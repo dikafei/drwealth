@@ -41,7 +41,14 @@ function drwealth_status_pill_level( $user_id ) {
 }
 
 function drwealth_status_pill_html( $user_id ) {
-	$level  = drwealth_status_pill_level( $user_id );
+	$level = drwealth_status_pill_level( $user_id );
+
+	// No pill for Free members (only Premium and Brain show one). Bring it back with:
+	// add_filter( 'drwealth_status_pill_show_free', '__return_true' );
+	if ( 'free' === $level && ! apply_filters( 'drwealth_status_pill_show_free', false ) ) {
+		return '';
+	}
+
 	$labels = array(
 		'free'    => 'Free',
 		'premium' => 'Premium',
