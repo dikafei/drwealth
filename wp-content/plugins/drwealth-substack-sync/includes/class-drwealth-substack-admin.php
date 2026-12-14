@@ -39,6 +39,7 @@ class DrWealth_Substack_Admin {
 		add_action( 'wp_ajax_drwealth_substack_import_one', array( __CLASS__, 'handle_ajax_import_one' ) );
 		add_action( 'admin_post_drwealth_substack_duplicates', array( __CLASS__, 'handle_duplicates' ) );
 		add_action( 'admin_post_drwealth_substack_reclean', array( __CLASS__, 'handle_reclean' ) );
+		add_action( 'admin_post_drwealth_substack_stagingurls', array( __CLASS__, 'handle_stagingurls' ) );
 		add_action( 'admin_post_drwealth_substack_covers', array( __CLASS__, 'handle_covers' ) );
 		add_action( 'show_user_profile', array( __CLASS__, 'render_user_profile_fields' ) );
 		add_action( 'edit_user_profile', array( __CLASS__, 'render_user_profile_fields' ) );
@@ -206,6 +207,7 @@ class DrWealth_Substack_Admin {
 
 		<?php self::render_leftovers_box(); ?>
 		<?php self::render_reclean_box(); ?>
+		<?php self::render_stagingurls_box(); ?>
 		<?php self::render_covers_box(); ?>
 
 		<h2>Imported Substack posts</h2>
@@ -1288,6 +1290,90 @@ class DrWealth_Substack_Admin {
 	const TRANSIENT_RECLEAN = 'drwealth_substack_reclean_result';
 
 	/** Box on the Posts tab: re-run the content clean-up on posts already on the site. */
+	const STAGING_HOST = 'staging-444a-drwealthcom.wpcomstaging.com';
+
+	/** Box on the Posts tab: replace the old staging address with drwealth.com inside posts. */
+	protected static function render_stagingurls_box() {
+		global $wpdb;
+
+		$done = get_transient( 'drwealth_substack_stagingurls_result' );
+		delete_transient( 'drwealth_substack_stagingurls_result' );
+		self::render_simple_notice( $done );
+
+		$like  = '%' . $wpdb->esc_like( self::STAGING_HOST ) . '%';
+		$posts = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_content LIKE %s OR post_excerpt LIKE %s", $like, $like ) ); // phpcs:ignore
+		$meta  = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_value LIKE %s AND meta_value NOT LIKE %s AND meta_value NOT LIKE %s", $like, 'a:%', 's:%' ) ); // phpcs:ignore
+		?>
+		<h2>Old staging address inside posts</h2>
+		<p>
+			Imported posts can still store image and link addresses as <code><?php echo esc_html( self::STAGING_HOST ); ?></code>. Readers don't notice because the page swaps the address
+			while loading, but it must be fixed before the staging site is ever deleted. This replaces that address with <code>drwealth.com</code> in post content, excerpts and plain post fields.
+			Modified dates are not changed. <strong>Take a backup first.</strong>
+		</p>
+		<p><strong>Found now:</strong> <?php echo (int) $posts; ?> post(s) and <?php echo (int) $meta; ?> plain post field(s) still contain it.</p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<?php wp_nonce_field( 'drwealth_substack_stagingurls' ); ?>
+			<input type="hidden" name="action" value="drwealth_substack_stagingurls" />
+			<label><input type="checkbox" name="backup_done" value="1" /> I have a backup</label>
+			<?php submit_button( 'Replace now', 'secondary', 'submit', false ); ?>
+		</form>
+		<?php
+	}
+
+	public static function handle_stagingurls() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'Not allowed.' );
+		}
+
+		check_admin_referer( 'drwealth_substack_stagingurls' );
+
+		global $wpdb;
+
+		if ( empty( $_POST['backup_done'] ) ) {
+			$message  = 'Tick "I have a backup" first. Nothing was changed.';
+			$is_error = true;
+		} else {
+			$from  = self::STAGING_HOST;
+			$to    = 'drwealth.com';
+			$like  = '%' . $wpdb->esc_like( $from ) . '%';
+			$limit = time() + 20;
+
+			$posts = 0;
+
+			while ( time() < $limit ) {
+				$n = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s), post_excerpt = REPLACE(post_excerpt, %s, %s) WHERE post_content LIKE %s OR post_excerpt LIKE %s LIMIT 200", $from, $to, $from, $to, $like, $like ) ); // phpcs:ignore
+
+				if ( ! $n ) {
+					break;
+				}
+
+				$posts += (int) $n;
+			}
+
+			$meta_n = 0;
+			$ids    = $wpdb->get_col( $wpdb->prepare( "SELECT meta_id FROM {$wpdb->postmeta} WHERE meta_value LIKE %s AND meta_value NOT LIKE %s AND meta_value NOT LIKE %s LIMIT 2000", $like, 'a:%', 's:%' ) ); // phpcs:ignore
+
+			foreach ( $ids as $meta_id ) {
+				if ( time() >= $limit ) {
+					break;
+				}
+
+				$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->postmeta} SET meta_value = REPLACE(meta_value, %s, %s) WHERE meta_id = %d", $from, $to, $meta_id ) ); // phpcs:ignore
+				$meta_n++;
+			}
+
+			wp_cache_flush();
+
+			$left     = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_content LIKE %s OR post_excerpt LIKE %s", $like, $like ) ); // phpcs:ignore
+			$message  = sprintf( 'Replaced in %d post(s) and %d plain field(s). %d post(s) still contain the old address%s', $posts, $meta_n, $left, $left ? ': click Replace again.' : '.' );
+			$is_error = false;
+		}
+
+		set_transient( 'drwealth_substack_stagingurls_result', array( 'message' => $message, 'is_error' => $is_error ), 5 * MINUTE_IN_SECONDS );
+		wp_safe_redirect( admin_url( 'tools.php?page=drwealth-substack-sync&tab=posts' ) );
+		exit;
+	}
+
 	protected static function render_reclean_box() {
 		$result = get_transient( self::TRANSIENT_RECLEAN );
 		delete_transient( self::TRANSIENT_RECLEAN );

@@ -23,3 +23,4 @@ require_once DRWEALTH_UTILITIES_DIR . 'includes/header-status-pill.php';
 require_once DRWEALTH_UTILITIES_DIR . 'includes/signup-consent.php';
 require_once DRWEALTH_UTILITIES_DIR . 'includes/post-source.php';
 require_once DRWEALTH_UTILITIES_DIR . 'includes/spacing-fixes.php';
+require_once DRWEALTH_UTILITIES_DIR . 'includes/checkout-and-social.php';
