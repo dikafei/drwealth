@@ -70,7 +70,7 @@ class DrWealth_Substack_Subscriber_Importer {
 	 *     @type array $errors  Human-readable error strings.
 	 * }
 	 */
-	public static function import_zip( $zip_path, $limit = 10, $only_paid = true ) {
+	public static function import_zip( $zip_path, $only_paid = true ) {
 
 		$result = array(
 			'created'  => 0,
@@ -78,6 +78,7 @@ class DrWealth_Substack_Subscriber_Importer {
 			'skipped'  => array(),
 			'errors'   => array(),
 			'not_paid' => 0,
+			'staged'   => true,
 		);
 
 		if ( ! self::memberships_available() ) {
@@ -123,11 +124,10 @@ class DrWealth_Substack_Subscriber_Importer {
 			$rows = $paid;
 		}
 
-		$limit = max( 1, min( 1000, (int) $limit ) );
-		$rows  = array_slice( $rows, 0, $limit );
+		self::maybe_install();
 
 		foreach ( $rows as $row ) {
-			$outcome = self::import_row( $row, $publication_key );
+			$outcome = self::stage_row( $row, $publication_key );
 
 			if ( is_wp_error( $outcome ) ) {
 				$result['errors'][] = ( isset( $row['email'] ) ? $row['email'] : '?' ) . ': ' . $outcome->get_error_message();
@@ -163,73 +163,329 @@ class DrWealth_Substack_Subscriber_Importer {
 		return 'unknown';
 	}
 
-	/**
-	 * Import a single CSV row (one subscriber) into a WordPress user.
-	 *
-	 * @return string|WP_Error 'created', 'updated', 'skipped', or a WP_Error on failure.
-	 */
-	protected static function import_row( array $row, $publication_key ) {
+	const TABLE = 'drwealth_substack_subscribers';
 
-		$email = isset( $row['email'] ) ? sanitize_email( trim( $row['email'] ) ) : '';
+	public static function table() {
+		global $wpdb;
+
+		return $wpdb->prefix . self::TABLE;
+	}
+
+	/** Create the staging table when it is missing. Cheap: one option check. */
+	public static function maybe_install() {
+		if ( get_option( 'drwealth_substack_subs_table' ) === '2' ) {
+			return;
+		}
+
+		global $wpdb;
+
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+		dbDelta(
+			'CREATE TABLE ' . self::table() . ' (
+				id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+				email varchar(190) NOT NULL,
+				publication varchar(60) NOT NULL,
+				plan varchar(40) NOT NULL DEFAULT \'\',
+				is_active tinyint(1) NOT NULL DEFAULT 0,
+				expiry varchar(40) NOT NULL DEFAULT \'\',
+				sub_created_at varchar(40) NOT NULL DEFAULT \'\',
+				imported_at datetime NOT NULL,
+				end_override datetime DEFAULT NULL,
+				user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+				processed_at datetime DEFAULT NULL,
+				PRIMARY KEY  (id),
+				UNIQUE KEY email_pub (email,publication),
+				KEY user_id (user_id)
+			) ' . $wpdb->get_charset_collate() . ';'
+		);
+
+		update_option( 'drwealth_substack_subs_table', '2', false );
+	}
+
+	/**
+	 * Save one CSV row in the staging table. No WordPress account and no membership
+	 * is created here: that happens later, per ticked person (see process_emails()).
+	 *
+	 * @return string|WP_Error 'created' (new in the list), 'updated', 'skipped'.
+	 */
+	protected static function stage_row( array $row, $publication_key ) {
+		global $wpdb;
+
+		$email = isset( $row['email'] ) ? strtolower( sanitize_email( trim( $row['email'] ) ) ) : '';
 
 		if ( ! $email || ! is_email( $email ) ) {
 			return 'skipped';
 		}
 
-		// Dedupe key: email. Re-importing the same subscriber updates the
-		// existing WordPress user instead of creating a duplicate.
-		$existing_user = get_user_by( 'email', $email );
-		$is_new        = ! $existing_user;
+		$is_active = isset( $row['active_subscription'] ) && 'true' === strtolower( trim( $row['active_subscription'] ) );
+		$data      = array(
+			'plan'           => isset( $row['plan'] ) ? (string) $row['plan'] : '',
+			'is_active'      => $is_active ? 1 : 0,
+			'expiry'         => isset( $row['expiry'] ) ? (string) $row['expiry'] : '',
+			'sub_created_at' => isset( $row['created_at'] ) ? (string) $row['created_at'] : '',
+		);
 
-		if ( $existing_user ) {
-			$user_id = $existing_user->ID;
-		} else {
-			$user_id = self::create_user( $email );
+		$id = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM ' . self::table() . ' WHERE email = %s AND publication = %s', $email, $publication_key ) ); // phpcs:ignore
 
-			if ( is_wp_error( $user_id ) ) {
-				return $user_id;
+		if ( $id ) {
+			$wpdb->update( self::table(), $data, array( 'id' => $id ) );
+
+			return 'updated';
+		}
+
+		$ok = $wpdb->insert(
+			self::table(),
+			array_merge(
+				$data,
+				array(
+					'email'       => $email,
+					'publication' => $publication_key,
+					'imported_at' => current_time( 'mysql' ),
+				)
+			)
+		);
+
+		return $ok ? 'created' : new WP_Error( 'db', 'Could not save the row.' );
+	}
+
+	/** Tier of one staged row, same rule as before. */
+	protected static function tier_of_row( $row ) {
+		// "lifetime" in the export is not trusted (every such row carries an expiry date): treated like any paid plan.
+		return ! empty( $row->is_active ) ? self::MEMBERSHIP_PLAN_PREMIUM_SLUG : self::MEMBERSHIP_PLAN_FREE_SLUG;
+	}
+
+	/**
+	 * What a staged person would get if processed now (nothing is changed).
+	 *
+	 * @param object[] $rows Staged rows of one email.
+	 */
+	public static function preview_rows( $rows, $now = null ) {
+		$override = self::override_of( $rows );
+
+		if ( $override ) {
+			return self::override_plan( $override, $now );
+		}
+
+		$entries = array();
+
+		foreach ( $rows as $r ) {
+			$entries[] = array(
+				'tier' => self::tier_of_row( $r ),
+				'ts'   => $r->expiry ? strtotime( $r->expiry ) : false,
+			);
+		}
+
+		return self::plan_from_entries( $entries, $now );
+	}
+
+	/** A fixed end date (site time) set on a staged row, used for test people. */
+	protected static function override_of( $rows ) {
+		foreach ( $rows as $r ) {
+			if ( ! empty( $r->end_override ) ) {
+				return $r->end_override;
 			}
 		}
 
-		// Case-insensitive: Substack itself exports lowercase "true"/"false",
-		// but a file that's been opened and re-saved in Excel/Sheets often
-		// comes back as "TRUE"/"FALSE", which would otherwise silently
-		// classify every subscriber in the file as inactive/Free.
-		$is_active = isset( $row['active_subscription'] ) && 'true' === strtolower( trim( $row['active_subscription'] ) );
-		$plan_raw  = isset( $row['plan'] ) ? $row['plan'] : '';
+		return '';
+	}
 
-		update_user_meta( $user_id, self::META_ACTIVE . '_' . $publication_key, $is_active ? 'true' : 'false' );
-		update_user_meta( $user_id, self::META_PLAN . '_' . $publication_key, $plan_raw );
-		update_user_meta( $user_id, self::META_EXPIRY . '_' . $publication_key, isset( $row['expiry'] ) ? $row['expiry'] : '' );
-		update_user_meta( $user_id, self::META_CREATED_AT . '_' . $publication_key, isset( $row['created_at'] ) ? $row['created_at'] : '' );
+	protected static function override_plan( $end, $now = null ) {
+		$now = $now ? (int) $now : time();
 
-		// This publication's own tier — kept per-publication for historical
-		// reference (shown on the user profile), even though the actual
-		// WooCommerce membership assigned below is the combined one.
-		//
-		// Lifetime if the export's plan is "lifetime", Premium for any other
-		// active subscription (yearly, monthly, comp, or "other" — not yet
-		// differentiated), Free if inactive.
-		if ( $is_active && 'lifetime' === strtolower( trim( $plan_raw ) ) ) {
-			$tier = self::MEMBERSHIP_PLAN_PREMIUM_LIFETIME_SLUG;
-		} elseif ( $is_active ) {
-			$tier = self::MEMBERSHIP_PLAN_PREMIUM_SLUG;
-		} else {
-			$tier = self::MEMBERSHIP_PLAN_FREE_SLUG;
+		return array(
+			'slug'           => self::MEMBERSHIP_PLAN_PREMIUM_SLUG,
+			'end'            => $end,
+			'expiry'         => substr( $end, 0, 10 ),
+			'remaining_days' => 0,
+			'computed_at'    => gmdate( 'Y-m-d H:i:s', $now ),
+		);
+	}
+
+	/** Add (or replace) a test person who expires at an exact time. $end is site-local 'Y-m-d H:i:s'. */
+	public static function stage_test( $email, $end ) {
+		global $wpdb;
+
+		self::maybe_install();
+
+		$email = strtolower( sanitize_email( $email ) );
+
+		if ( ! is_email( $email ) || ! strtotime( $end ) ) {
+			return new WP_Error( 'bad', 'Need a valid email and date.' );
 		}
 
-		update_user_meta( $user_id, self::META_MEMBERSHIP . '_' . $publication_key, $tier );
+		$wpdb->delete( self::table(), array( 'email' => $email ) );
+		$gmt = get_gmt_from_date( $end, 'Y-m-d\\TH:i:s\\Z' );
 
-		self::track_publication( $user_id, $publication_key );
+		$wpdb->insert(
+			self::table(),
+			array(
+				'email'          => $email,
+				'publication'    => 'test',
+				'plan'           => 'test',
+				'is_active'      => 1,
+				'expiry'         => $gmt,
+				'sub_created_at' => '',
+				'imported_at'    => current_time( 'mysql' ),
+				'end_override'   => $end,
+			)
+		);
 
-		// Importing only creates the user and records the Substack data for each
-		// publication. The WooCommerce membership (and its end date) is created later,
-		// in the same step that sends the migration email (see activate_membership()),
-		// so both publications' data can be combined at that point.
+		return true;
+	}
 
-		$result = $is_new ? 'created' : 'updated';
+	/** All staged rows of the given emails, grouped by email. */
+	public static function staged_rows_for( $emails ) {
+		global $wpdb;
 
-		drwealth_substack_stamp( 'user', $user_id, $result );
+		$emails = array_values( array_filter( array_map( 'strtolower', (array) $emails ) ) );
+
+		if ( ! $emails ) {
+			return array();
+		}
+
+		$in   = implode( ',', array_fill( 0, count( $emails ), '%s' ) );
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM ' . self::table() . " WHERE email IN ($in) ORDER BY publication", $emails ) ); // phpcs:ignore
+		$out  = array();
+
+		foreach ( $rows as $r ) {
+			$out[ $r->email ][] = $r;
+		}
+
+		return $out;
+	}
+
+	/** Take people off the list (staged rows only; WordPress users are never touched). Processed people stay. */
+	public static function remove_emails( $emails ) {
+		global $wpdb;
+
+		$result = array(
+			'sent'    => 0,
+			'skipped' => 0,
+			'errors'  => array(),
+		);
+
+		foreach ( array_unique( array_map( 'strtolower', (array) $emails ) ) as $email ) {
+			$gone = $wpdb->query( $wpdb->prepare( 'DELETE FROM ' . self::table() . ' WHERE email = %s AND processed_at IS NULL', $email ) ); // phpcs:ignore
+
+			if ( $gone ) {
+				$result['sent']++;
+			} else {
+				$result['skipped']++;
+			}
+		}
+
+		return $result;
+	}
+
+	/** Send the email again to already processed people. Membership and end date are not touched. */
+	public static function resend_emails( $emails ) {
+		global $wpdb;
+
+		$result = array(
+			'sent'    => 0,
+			'skipped' => 0,
+			'errors'  => array(),
+		);
+
+		foreach ( array_unique( array_map( 'strtolower', (array) $emails ) ) as $email ) {
+			$user_id = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(user_id) FROM ' . self::table() . ' WHERE email = %s AND processed_at IS NOT NULL', $email ) ); // phpcs:ignore
+
+			if ( ! $user_id ) {
+				$result['skipped']++;
+				continue;
+			}
+
+			$sent = DrWealth_Substack_Mailer::send_to_user( $user_id );
+
+			if ( is_wp_error( $sent ) ) {
+				$result['errors'][] = $email . ': ' . $sent->get_error_message();
+				continue;
+			}
+
+			$result['sent']++;
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Process the ticked people: for each email create the account (or reuse it), save the
+	 * Substack data, then give the membership and send the email in one step.
+	 * Anyone already processed is skipped.
+	 *
+	 * @param string[] $emails
+	 * @return array{sent:int,skipped:int,errors:string[]}
+	 */
+	public static function process_emails( $emails ) {
+		global $wpdb;
+
+		$result = array(
+			'sent'    => 0,
+			'skipped' => 0,
+			'errors'  => array(),
+		);
+
+		$groups = self::staged_rows_for( array_unique( (array) $emails ) );
+
+		foreach ( (array) $emails as $email ) {
+			$email = strtolower( $email );
+
+			if ( empty( $groups[ $email ] ) ) {
+				$result['skipped']++;
+				continue;
+			}
+
+			$rows = $groups[ $email ];
+
+			if ( ! empty( $rows[0]->processed_at ) ) {
+				$result['skipped']++;
+				unset( $groups[ $email ] );
+				continue;
+			}
+
+			unset( $groups[ $email ] ); // A repeated email in the same request is only done once.
+
+			$user = get_user_by( 'email', $email );
+
+			if ( $user ) {
+				$user_id = $user->ID;
+			} else {
+				$user_id = self::create_user( $email );
+
+				if ( is_wp_error( $user_id ) ) {
+					$result['errors'][] = $email . ': ' . $user_id->get_error_message();
+					continue;
+				}
+			}
+
+			foreach ( $rows as $r ) {
+				$pub = $r->publication;
+
+				update_user_meta( $user_id, self::META_ACTIVE . '_' . $pub, $r->is_active ? 'true' : 'false' );
+				update_user_meta( $user_id, self::META_PLAN . '_' . $pub, $r->plan );
+				update_user_meta( $user_id, self::META_EXPIRY . '_' . $pub, $r->expiry );
+				update_user_meta( $user_id, self::META_CREATED_AT . '_' . $pub, $r->sub_created_at );
+				update_user_meta( $user_id, self::META_MEMBERSHIP . '_' . $pub, self::tier_of_row( $r ) );
+				self::track_publication( $user_id, $pub );
+			}
+
+			$override = self::override_of( $rows );
+
+			if ( $override && ! self::get_activation( $user_id ) ) {
+				update_user_meta( $user_id, self::META_ACTIVATION, self::override_plan( $override ) );
+			}
+
+			$sent = DrWealth_Substack_Mailer::send_to_user( $user_id );
+
+			if ( is_wp_error( $sent ) ) {
+				$result['errors'][] = $email . ': ' . $sent->get_error_message();
+				continue;
+			}
+
+			$wpdb->query( $wpdb->prepare( 'UPDATE ' . self::table() . ' SET user_id = %d, processed_at = %s WHERE email = %s', $user_id, current_time( 'mysql' ), $email ) ); // phpcs:ignore
+			$result['sent']++;
+		}
 
 		return $result;
 	}
@@ -241,10 +497,9 @@ class DrWealth_Substack_Subscriber_Importer {
 	 * Work out the membership a user gets on activation, from the data of every
 	 * publication they were imported from. Pure calculation: changes nothing.
 	 *
-	 * - Any lifetime plan: Premium with no end date.
 	 * - Otherwise the remaining time on each active paid plan (expiry minus now) is
-	 *   added together, counted from $now, then rounded up to the end of that month
-	 *   (the buffer). Plans already past their expiry add nothing.
+	 *   added together, counted from $now, plus a 2 week buffer (filter
+	 *   drwealth_substack_buffer_days), ending at the end of that day. Plans already past their expiry add nothing.
 	 * - An active plan with no usable expiry date: Premium with no end date.
 	 * - Nothing paid left: Free.
 	 *
@@ -253,19 +508,36 @@ class DrWealth_Substack_Subscriber_Importer {
 	 * @return array{slug:string,end:string,expiry:string,remaining_days:int,computed_at:string}
 	 */
 	public static function plan_activation( $user_id, $now = null ) {
+		$entries = array();
+
+		foreach ( self::get_tracked_publications( $user_id ) as $publication_key ) {
+			$entries[] = array(
+				'tier' => get_user_meta( $user_id, self::META_MEMBERSHIP . '_' . $publication_key, true ),
+				'ts'   => self::expiry_timestamp( $user_id, $publication_key ),
+			);
+		}
+
+		return self::plan_from_entries( $entries, $now );
+	}
+
+	/** The calculation behind plan_activation(), from a list of array( tier, ts ). */
+	protected static function plan_from_entries( $entries, $now = null ) {
 		$now       = $now ? (int) $now : time();
 		$lifetime  = false;
 		$open      = false;
 		$remaining = 0;
 
-		foreach ( self::get_tracked_publications( $user_id ) as $publication_key ) {
-			$slug = get_user_meta( $user_id, self::META_MEMBERSHIP . '_' . $publication_key, true );
+		foreach ( $entries as $e ) {
+			$slug = $e['tier'];
+			$ts   = $e['ts'];
+
+			if ( self::MEMBERSHIP_PLAN_PREMIUM_LIFETIME_SLUG === $slug ) {
+				$slug = self::MEMBERSHIP_PLAN_PREMIUM_SLUG; // No lifetime plans: use the expiry dates.
+			}
 
 			if ( self::MEMBERSHIP_PLAN_PREMIUM_LIFETIME_SLUG === $slug ) {
 				$lifetime = true;
 			} elseif ( self::MEMBERSHIP_PLAN_PREMIUM_SLUG === $slug ) {
-				$ts = self::expiry_timestamp( $user_id, $publication_key );
-
 				if ( ! $ts ) {
 					$open = true;
 				} elseif ( $ts > $now ) {
@@ -285,11 +557,10 @@ class DrWealth_Substack_Subscriber_Importer {
 		if ( $lifetime ) {
 			$out['slug'] = self::MEMBERSHIP_PLAN_PREMIUM_LIFETIME_SLUG;
 		} elseif ( $remaining > 0 ) {
-			$end = ( new DateTime( '@' . ( $now + $remaining ) ) )->setTimezone( wp_timezone() );
-
-			if ( 'none' !== apply_filters( 'drwealth_substack_expiry_buffer', 'end_of_month' ) ) {
-				$end->modify( 'last day of this month' )->setTime( 23, 59, 59 );
-			}
+			// Buffer: 2 extra weeks after the combined time (spreads renewals out, instead of piling them up at month end).
+			$buffer_days = (int) apply_filters( 'drwealth_substack_buffer_days', 14 );
+			$end         = ( new DateTime( '@' . ( $now + $remaining + $buffer_days * DAY_IN_SECONDS ) ) )->setTimezone( wp_timezone() );
+			$end->setTime( 23, 59, 59 );
 
 			$out['slug']           = self::MEMBERSHIP_PLAN_PREMIUM_SLUG;
 			$out['end']            = $end->format( 'Y-m-d H:i:s' );

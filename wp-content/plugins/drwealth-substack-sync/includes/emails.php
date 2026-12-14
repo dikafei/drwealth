@@ -283,13 +283,24 @@ add_action(
 			return;
 		}
 
+		// Account made during checkout: the Premium/Brain welcome email follows right away,
+		// so skip the free one (avoids two emails back to back). That email carries the
+		// set-password link instead (see drwealth_emails_maybe_send_premium).
+		if ( defined( 'WOOCOMMERCE_CHECKOUT' ) && WOOCOMMERCE_CHECKOUT && apply_filters( 'drwealth_skip_free_email_at_checkout', true, $customer_id ) ) {
+			if ( $password_generated ) {
+				update_user_meta( $customer_id, '_drwealth_needs_password_link', 1 );
+			}
+
+			return;
+		}
+
 		$body = drwealth_emails_render( $s['signup_body'], $user );
 
 		// Password was auto-generated (e.g. created at checkout): give them a way to set one.
 		if ( $password_generated ) {
 			$key = get_password_reset_key( $user );
 			if ( ! is_wp_error( $key ) ) {
-				$link  = network_site_url( 'wp-login.php?action=rp&key=' . rawurlencode( $key ) . '&login=' . rawurlencode( $user->user_login ), 'login' );
+				$link  = DrWealth_Substack_Mailer::reset_url( $user, $key );
 				$body .= '<p>Set your password here: <a href="' . esc_url( $link ) . '">' . esc_html( $link ) . '</a></p>';
 			}
 		}
@@ -370,7 +381,20 @@ function drwealth_emails_maybe_send_premium( $user_membership, $force = false ) 
 
 	$user = get_userdata( $user_id );
 
-	if ( $user && drwealth_emails_send( $user, drwealth_emails_render( $s[ $type . '_subject' ], $user ), drwealth_emails_render( $s[ $type . '_body' ], $user ) ) ) {
+	$body = $user ? drwealth_emails_render( $s[ $type . '_body' ], $user ) : '';
+
+	// Account was created at checkout with a generated password: add the set-password link here.
+	if ( $user && get_user_meta( $user_id, '_drwealth_needs_password_link', true ) ) {
+		$key = get_password_reset_key( $user );
+
+		if ( ! is_wp_error( $key ) ) {
+			$link  = DrWealth_Substack_Mailer::reset_url( $user, $key );
+			$body .= '<p>Set your password here: <a href="' . esc_url( $link ) . '">' . esc_html( $link ) . '</a></p>';
+			delete_user_meta( $user_id, '_drwealth_needs_password_link' );
+		}
+	}
+
+	if ( $user && drwealth_emails_send( $user, drwealth_emails_render( $s[ $type . '_subject' ], $user ), $body ) ) {
 		update_user_meta( $user_id, $meta, current_time( 'mysql' ) );
 		update_post_meta( $mid, $meta, current_time( 'mysql' ) );
 	}
@@ -424,6 +448,34 @@ add_action(
 	},
 	20,
 	2
+);
+
+/**
+ * WooCommerce only auto-completes orders that are virtual AND downloadable. Our plans
+ * are virtual only, so paid orders stayed on "Processing". Complete them when every
+ * item is virtual (physical orders are left alone).
+ */
+add_filter(
+	'woocommerce_payment_complete_order_status',
+	function ( $status, $order_id, $order = null ) {
+		$order = $order instanceof WC_Order ? $order : wc_get_order( $order_id );
+
+		if ( ! $order || 'processing' !== $status || ! $order->get_items() ) {
+			return $status;
+		}
+
+		foreach ( $order->get_items() as $item ) {
+			$product = is_callable( array( $item, 'get_product' ) ) ? $item->get_product() : null;
+
+			if ( ! $product || ! $product->is_virtual() ) {
+				return $status;
+			}
+		}
+
+		return 'completed';
+	},
+	20,
+	3
 );
 
 /**

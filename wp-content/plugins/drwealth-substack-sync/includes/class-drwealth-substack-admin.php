@@ -17,6 +17,7 @@ class DrWealth_Substack_Admin {
 	const NONCE_ACTION_EMAIL_SETTINGS  = 'drwealth_substack_save_email_settings';
 	const NONCE_ACTION_SEND_EMAIL      = 'drwealth_substack_send_welcome_email';
 	const NONCE_ACTION_SEND_BATCH      = 'drwealth_substack_send_welcome_batch';
+	const NONCE_ACTION_SEND_SELECTED   = 'drwealth_substack_send_selected';
 
 	const TRANSIENT_POSTS          = 'drwealth_substack_import_posts_result';
 	const TRANSIENT_SUBSCRIBERS    = 'drwealth_substack_import_subscribers_result';
@@ -31,6 +32,8 @@ class DrWealth_Substack_Admin {
 		add_action( 'admin_post_drwealth_substack_save_email_settings', array( __CLASS__, 'handle_save_email_settings' ) );
 		add_action( 'admin_post_drwealth_substack_send_welcome_email', array( __CLASS__, 'handle_send_welcome_email' ) );
 		add_action( 'admin_post_drwealth_substack_send_welcome_batch', array( __CLASS__, 'handle_send_welcome_batch' ) );
+		add_action( 'admin_post_drwealth_substack_send_selected', array( __CLASS__, 'handle_send_selected' ) );
+		add_action( 'admin_post_drwealth_substack_add_test', array( __CLASS__, 'handle_add_test' ) );
 		add_action( 'admin_post_drwealth_substack_leftovers', array( __CLASS__, 'handle_leftovers' ) );
 		add_action( 'admin_post_drwealth_substack_undo_run', array( __CLASS__, 'handle_undo_run' ) );
 		add_action( 'wp_ajax_drwealth_substack_import_one', array( __CLASS__, 'handle_ajax_import_one' ) );
@@ -99,8 +102,7 @@ class DrWealth_Substack_Admin {
 		<div class="notice notice-<?php echo empty( $result['errors'] ) ? 'success' : 'error'; ?> is-dismissible">
 			<p>
 				<strong>Import finished.</strong>
-				Created: <?php echo (int) $result['created']; ?>,
-				Updated: <?php echo (int) $result['updated']; ?>,
+<?php if ( ! empty( $result['staged'] ) ) : ?>Added to the list: <?php echo (int) $result['created']; ?>, Already on the list (refreshed): <?php echo (int) $result['updated']; ?>,<?php else : ?>Created: <?php echo (int) $result['created']; ?>, Updated: <?php echo (int) $result['updated']; ?>,<?php endif; ?>
 				<?php if ( isset( $result['matched'] ) ) : ?>
 					Already on the site (left as is): <?php echo count( $result['matched'] ); ?>,
 				<?php endif; ?>
@@ -236,50 +238,32 @@ class DrWealth_Substack_Admin {
 					</td>
 				</tr>
 				<tr>
-					<th><label for="drwealth_sub_limit">Number of subscribers to import</label></th>
-					<td>
-						<input type="number" name="limit" id="drwealth_sub_limit" value="10" min="1" max="1000" />
-						<p class="description">
-							Most recently created subscribers first. Existing WordPress users (matched by email) are updated, not duplicated.
-							Import creates the user and saves the Substack data only. <strong>No membership is created here.</strong>
-							Import both publications' files first; the membership is created later, together with the email (see below).
-						</p>
-					</td>
-				</tr>
-				<tr>
 					<th>Who to import</th>
 					<td>
 						<label><input type="checkbox" name="only_paid" value="1" checked /> Only subscribers with an active paid plan</label>
 						<p class="description">
-							On by default: free Substack readers are not imported (no account is created for them). The limit above then counts paid subscribers only.
-							Untick to import everyone in the file.
+							On by default: free Substack readers are left out. Untick to list everyone in the file.
+							Importing only fills the list below. <strong>No account and no membership is created, and no email is sent.</strong>
+							Import both publications' files first, then tick who to process.
 						</p>
 					</td>
 				</tr>
 			</table>
 
-			<?php submit_button( 'Import Subscribers' ); ?>
+			<?php submit_button( 'Add to the list' ); ?>
 		</form>
 
-		<h2>Activate memberships + send emails</h2>
-		<p>
-			<?php echo (int) DrWealth_Substack_Mailer::count_pending(); ?> imported subscriber(s) haven't been activated and emailed yet.
-			Each run, for every person, in one step: add up the remaining time from both newsletters (counted from today, rounded up to the
-			end of the month), create their membership with that end date, and send the migration email. Lifetime plans get no end date.
-			Importing never does any of this, and each subscriber is only processed once this way (the per-row "Resend" button re-sends the
-			email only, with the same end date).
-		</p>
+		<h3>Add a test person</h3>
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
-			<?php wp_nonce_field( self::NONCE_ACTION_SEND_BATCH ); ?>
-			<input type="hidden" name="action" value="drwealth_substack_send_welcome_batch" />
-			<label>
-				Emails to send this run:
-				<input type="number" name="batch_limit" value="20" min="1" max="500" />
-			</label>
-			<?php submit_button( 'Activate + email batch', 'secondary', 'submit', false ); ?>
+			<?php wp_nonce_field( 'drwealth_substack_add_test' ); ?>
+			<input type="hidden" name="action" value="drwealth_substack_add_test" />
+			<input type="email" name="test_email" placeholder="email" required />
+			<input type="datetime-local" name="test_end" required />
+			<button type="submit" class="button">Add to the list</button>
+			<span class="description">Expires at exactly this time (site time), with no end-of-month rounding. For testing expiry.</span>
 		</form>
 
-		<h2>Imported Substack subscribers</h2>
+		<h2>Subscribers to process</h2>
 		<?php self::render_imported_subscribers_table(); ?>
 		<?php
 	}
@@ -327,79 +311,137 @@ class DrWealth_Substack_Admin {
 	}
 
 	protected static function render_imported_subscribers_table() {
-		$users = get_users(
-			array(
-				'meta_key' => DrWealth_Substack_Subscriber_Importer::META_PUBLICATIONS,
-				'number'   => 20,
-				'orderby'  => 'registered',
-				'order'    => 'DESC',
-			)
-		);
+		global $wpdb;
 
-		if ( ! $users ) {
-			echo '<p>No subscribers imported yet.</p>';
+		DrWealth_Substack_Subscriber_Importer::maybe_install();
+
+		$table    = DrWealth_Substack_Subscriber_Importer::table();
+		$per_page = 50;
+		$paged    = isset( $_GET['sp'] ) ? max( 1, (int) $_GET['sp'] ) : 1; // phpcs:ignore WordPress.Security.NonceVerification
+		$filter   = isset( $_GET['sf'] ) ? sanitize_key( $_GET['sf'] ) : 'pending'; // phpcs:ignore WordPress.Security.NonceVerification
+		$search   = isset( $_GET['ss'] ) ? sanitize_text_field( wp_unslash( $_GET['ss'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+
+		$where  = '1=1';
+		$params = array();
+
+		if ( '' !== $search ) {
+			$where   .= ' AND email LIKE %s';
+			$params[] = '%' . $wpdb->esc_like( strtolower( $search ) ) . '%';
+		}
+
+		$having = 'pending' === $filter ? 'HAVING MAX(processed_at) IS NULL' : ( 'done' === $filter ? 'HAVING MAX(processed_at) IS NOT NULL' : '' );
+		$sql    = "SELECT email, MAX(processed_at) AS processed_at, MAX(user_id) AS user_id FROM $table WHERE $where GROUP BY email $having ORDER BY email ASC";
+
+		$all   = $params ? $wpdb->get_results( $wpdb->prepare( $sql, $params ) ) : $wpdb->get_results( $sql ); // phpcs:ignore
+		$total = count( $all );
+		$page  = array_slice( $all, ( $paged - 1 ) * $per_page, $per_page );
+		$rowsby = DrWealth_Substack_Subscriber_Importer::staged_rows_for( wp_list_pluck( $page, 'email' ) );
+		$base   = admin_url( 'tools.php?page=drwealth-substack-sync&tab=subscribers' );
+		?>
+		<form method="get" action="<?php echo esc_url( admin_url( 'tools.php' ) ); ?>" style="margin:8px 0">
+			<input type="hidden" name="page" value="drwealth-substack-sync" />
+			<input type="hidden" name="tab" value="subscribers" />
+			<select name="sf">
+				<option value="pending" <?php selected( $filter, 'pending' ); ?>>Not processed yet</option>
+				<option value="done" <?php selected( $filter, 'done' ); ?>>Already processed</option>
+				<option value="all" <?php selected( $filter, 'all' ); ?>>Everyone</option>
+			</select>
+			<input type="search" name="ss" value="<?php echo esc_attr( $search ); ?>" placeholder="Search email" />
+			<button type="submit" class="button">Filter</button>
+			<strong style="margin-left:12px"><?php echo (int) $total; ?> person/people</strong>
+		</form>
+		<?php
+		if ( ! $page ) {
+			echo '<p>Nobody on the list for this filter. Add an export above.</p>';
 			return;
 		}
 		?>
-		<table class="widefat striped">
-			<thead>
-				<tr>
-					<th>Email</th>
-					<th>Publication(s)</th>
-					<th>Plan</th>
-					<th>Active</th>
-					<th>Membership</th>
-					<th>Activation + email</th>
-				</tr>
-			</thead>
-			<tbody>
-				<?php foreach ( $users as $user ) :
-					$publications = DrWealth_Substack_Subscriber_Importer::get_tracked_publications( $user->ID );
-
-					$plans   = array();
-					$actives = array();
-
-					foreach ( $publications as $pub ) {
-						$plans[]   = get_user_meta( $user->ID, DrWealth_Substack_Subscriber_Importer::META_PLAN . '_' . $pub, true );
-						$actives[] = get_user_meta( $user->ID, DrWealth_Substack_Subscriber_Importer::META_ACTIVE . '_' . $pub, true );
-					}
-
-					$emailed_at = DrWealth_Substack_Mailer::get_emailed_at( $user->ID );
-					?>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<?php wp_nonce_field( self::NONCE_ACTION_SEND_SELECTED ); ?>
+			<input type="hidden" name="action" value="drwealth_substack_send_selected" />
+			<p>
+				<button type="submit" class="button button-primary" onclick="return confirm('For every ticked person: create the account, give the membership and send the email now?');">Create account + membership + email for ticked</button>
+				<button type="submit" name="mode" value="resend" class="button" onclick="return confirm('Send the email again to every ticked person who is already processed? Their membership and end date stay as they are.');">Resend email to ticked (already processed)</button>
+				<button type="submit" name="mode" value="remove" class="button" onclick="return confirm('Remove every ticked person from this list? Nothing is deleted from the site: only the list entry goes. Already processed people are not removed.');">Remove ticked from the list</button>
+				<span id="dw-ticked" style="margin-left:8px"></span>
+			</p>
+			<table class="widefat striped">
+				<thead>
 					<tr>
-						<td><a href="<?php echo esc_url( get_edit_user_link( $user->ID ) ); ?>"><?php echo esc_html( $user->user_email ); ?></a></td>
-						<td><?php echo esc_html( implode( ', ', $publications ) ); ?></td>
-						<td><?php echo esc_html( implode( ', ', $plans ) ); ?></td>
-						<td><?php echo esc_html( implode( ', ', $actives ) ); ?></td>
-						<td>
-							<?php
-							$activation = DrWealth_Substack_Subscriber_Importer::get_activation( $user->ID );
-
-							if ( $activation ) {
-								echo esc_html( $activation['slug'] . ( $activation['end'] ? ' until ' . mysql2date( get_option( 'date_format' ), $activation['end'] ) : '' ) );
-							} else {
-								$preview = DrWealth_Substack_Subscriber_Importer::plan_activation( $user->ID );
-								echo '<em>Not activated.</em> Would get: ' . esc_html( $preview['slug'] . ( $preview['end'] ? ' until ' . mysql2date( get_option( 'date_format' ), $preview['end'] ) : '' ) );
-							}
-							?>
-						</td>
-						<td>
-							<?php if ( $emailed_at ) : ?>
-								Sent <?php echo esc_html( mysql2date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $emailed_at ) ); ?><br />
-							<?php else : ?>
-								<em>Not sent</em><br />
-							<?php endif; ?>
-							<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline">
-								<?php wp_nonce_field( DrWealth_Substack_Admin::NONCE_ACTION_SEND_EMAIL ); ?>
-								<input type="hidden" name="action" value="drwealth_substack_send_welcome_email" />
-								<input type="hidden" name="user_id" value="<?php echo esc_attr( $user->ID ); ?>" />
-								<button type="submit" class="button button-small"><?php echo $emailed_at ? 'Resend' : 'Activate + email'; ?></button>
-							</form>
-						</td>
+						<td class="check-column"><input type="checkbox" id="dw-check-all" title="Tick everyone on this page who is not processed yet" /></td>
+						<th>Email</th>
+						<th>Substack plan(s)</th>
+						<th>Substack expiry</th>
+						<th>Will get</th>
+						<th>Expires on</th>
+						<th>Status</th>
 					</tr>
-				<?php endforeach; ?>
-			</tbody>
-		</table>
+				</thead>
+				<tbody>
+					<?php
+					foreach ( $page as $person ) :
+						$rows        = isset( $rowsby[ $person->email ] ) ? $rowsby[ $person->email ] : array();
+						$plan_bits   = array();
+						$expiry_bits = array();
+
+						foreach ( $rows as $r ) {
+							$ts            = $r->expiry ? strtotime( $r->expiry ) : false;
+							$plan_bits[]   = $r->publication . ': ' . ( $r->plan ? $r->plan : '-' ) . ( $r->is_active ? ' (active)' : '' );
+							$expiry_bits[] = $ts ? date_i18n( 'j M Y', $ts ) : '-';
+						}
+
+						$done   = ! empty( $person->processed_at );
+						$stored = $done && $person->user_id ? DrWealth_Substack_Subscriber_Importer::get_activation( (int) $person->user_id ) : false;
+						$info   = $stored ? $stored : DrWealth_Substack_Subscriber_Importer::preview_rows( $rows );
+						$end_ts = ! empty( $info['end'] ) ? strtotime( $info['end'] ) : false;
+						?>
+						<tr>
+							<th class="check-column">
+								<input type="checkbox" class="dw-pick" name="emails[]" value="<?php echo esc_attr( $person->email ); ?>" />
+							</th>
+							<td><?php echo esc_html( $person->email ); ?></td>
+							<td><?php echo esc_html( implode( ' | ', $plan_bits ) ); ?></td>
+							<td><?php echo esc_html( implode( ' | ', $expiry_bits ) ); ?></td>
+							<td><?php echo esc_html( DrWealth_Substack_Subscriber_Importer::get_plan_label( $info['slug'] ) ); ?></td>
+							<td><?php echo $end_ts ? esc_html( date_i18n( 'j M Y', $end_ts ) ) : ( DrWealth_Substack_Subscriber_Importer::MEMBERSHIP_PLAN_FREE_SLUG === $info['slug'] ? '-' : 'No end date' ); ?></td>
+							<td>
+								<?php
+								if ( $done ) {
+									echo 'Processed ' . esc_html( mysql2date( 'j M Y H:i', $person->processed_at ) ) . ' (<a href="' . esc_url( get_edit_user_link( (int) $person->user_id ) ) . '">user</a>)';
+								} else {
+									echo '<em>Not processed: no account yet</em>';
+								}
+								?>
+							</td>
+						</tr>
+					<?php endforeach; ?>
+				</tbody>
+			</table>
+		</form>
+		<?php
+		$pages = (int) ceil( $total / $per_page );
+
+		if ( $pages > 1 ) {
+			echo '<p>';
+			for ( $i = 1; $i <= $pages; $i++ ) {
+				$url = add_query_arg( array( 'sf' => $filter, 'ss' => $search, 'sp' => $i ), $base );
+				echo $i === $paged ? '<strong>' . (int) $i . '</strong> ' : '<a href="' . esc_url( $url ) . '">' . (int) $i . '</a> ';
+			}
+			echo '</p>';
+		}
+		?>
+		<p class="description">"Will get" and "Expires on" are worked out from today (both newsletters added together, plus 2 extra weeks) and are fixed at the moment you process the person.</p>
+		<script>
+		(function () {
+			var all = document.getElementById('dw-check-all');
+			var out = document.getElementById('dw-ticked');
+			var picks = function () { return Array.prototype.slice.call(document.querySelectorAll('.dw-pick')); };
+			var count = function () { out.textContent = picks().filter(function (c) { return c.checked; }).length + ' ticked'; };
+			if (all) { all.addEventListener('change', function () { picks().forEach(function (c) { c.checked = all.checked; }); count(); }); }
+			picks().forEach(function (c) { c.addEventListener('change', count); });
+			count();
+		})();
+		</script>
 		<?php
 	}
 
@@ -417,7 +459,7 @@ class DrWealth_Substack_Admin {
 			The migration email — sent from the Subscribers tab, either one at a time or in a batch, never automatically on import.
 			Each person gets the <strong>Free</strong> or <strong>Paid</strong> version depending on the plan they end up on.
 			Placeholders: <code>{first_name}</code>, <code>{display_name}</code>, <code>{email}</code>,
-			<code>{plan}</code>, <code>{expiry}</code>, <code>{reset_link}</code>, <code>{login_url}</code>,
+			<code>{plan}</code>, <code>{expiry}</code>, <code>{reset_link}</code>, <code>{reset_validity}</code>, <code>{login_url}</code>,
 			<code>{subscription_url}</code>, <code>{sender_email}</code>, <code>{free_unlocks}</code>, <code>{unlock_period}</code>, <code>{site_name}</code>.
 		</p>
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
@@ -545,8 +587,6 @@ class DrWealth_Substack_Admin {
 
 		check_admin_referer( self::NONCE_ACTION_SUBSCRIBERS );
 
-		$limit = isset( $_POST['limit'] ) ? (int) $_POST['limit'] : 10;
-
 		$uploaded = self::handle_upload( 'substack_zip' );
 
 		if ( is_wp_error( $uploaded ) ) {
@@ -563,7 +603,7 @@ class DrWealth_Substack_Admin {
 		}
 
 		$only_paid = ! empty( $_POST['only_paid'] );
-		$result    = DrWealth_Substack_Subscriber_Importer::import_zip( $uploaded, $limit, $only_paid );
+		$result    = DrWealth_Substack_Subscriber_Importer::import_zip( $uploaded, $only_paid );
 
 		if ( file_exists( $uploaded ) ) {
 			wp_delete_file( $uploaded );
@@ -1336,6 +1376,63 @@ class DrWealth_Substack_Admin {
 
 		set_transient( self::TRANSIENT_LEFTOVERS, array( 'message' => $message, 'is_error' => false ), 5 * MINUTE_IN_SECONDS );
 		wp_safe_redirect( admin_url( 'tools.php?page=drwealth-substack-sync&tab=posts' ) );
+		exit;
+	}
+
+	public static function handle_add_test() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'Not allowed.' );
+		}
+
+		check_admin_referer( 'drwealth_substack_add_test' );
+
+		$email = isset( $_POST['test_email'] ) ? sanitize_email( wp_unslash( $_POST['test_email'] ) ) : '';
+		$end   = isset( $_POST['test_end'] ) ? str_replace( 'T', ' ', sanitize_text_field( wp_unslash( $_POST['test_end'] ) ) ) : '';
+		$end   = strlen( $end ) === 16 ? $end . ':00' : $end;
+		$ok    = DrWealth_Substack_Subscriber_Importer::stage_test( $email, $end );
+
+		set_transient(
+			self::TRANSIENT_EMAIL_SEND,
+			array(
+				'message'  => is_wp_error( $ok ) ? $ok->get_error_message() : 'Added ' . $email . ' to the list, expiring ' . $end . '.',
+				'is_error' => is_wp_error( $ok ),
+			),
+			5 * MINUTE_IN_SECONDS
+		);
+		wp_safe_redirect( admin_url( 'tools.php?page=drwealth-substack-sync&tab=subscribers' ) );
+		exit;
+	}
+
+	public static function handle_send_selected() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'Not allowed.' );
+		}
+
+		check_admin_referer( self::NONCE_ACTION_SEND_SELECTED );
+
+		$emails = isset( $_POST['emails'] ) ? array_map( 'sanitize_email', (array) wp_unslash( $_POST['emails'] ) ) : array();
+		$mode   = isset( $_POST['mode'] ) ? sanitize_key( $_POST['mode'] ) : '';
+		$result = 'remove' === $mode ? DrWealth_Substack_Subscriber_Importer::remove_emails( $emails ) : ( 'resend' === $mode ? DrWealth_Substack_Subscriber_Importer::resend_emails( $emails ) : DrWealth_Substack_Subscriber_Importer::process_emails( $emails ) );
+
+		$message = sprintf( 'remove' === $mode ? 'Removed %d person/people from the list.' : ( 'resend' === $mode ? 'Email sent again to %d person/people.' : 'Created the account + membership and emailed %d person/people.' ), $result['sent'] );
+
+		if ( $result['skipped'] ) {
+			$message .= ' Skipped ' . (int) $result['skipped'] . ' (already done).';
+		}
+
+		if ( ! empty( $result['errors'] ) ) {
+			$message .= ' ' . count( $result['errors'] ) . ' error(s): ' . implode( '; ', $result['errors'] );
+		}
+
+		set_transient(
+			self::TRANSIENT_EMAIL_SEND,
+			array(
+				'message'  => $message,
+				'is_error' => ! empty( $result['errors'] ),
+			),
+			5 * MINUTE_IN_SECONDS
+		);
+		wp_safe_redirect( admin_url( 'tools.php?page=drwealth-substack-sync&tab=subscribers' ) );
 		exit;
 	}
 

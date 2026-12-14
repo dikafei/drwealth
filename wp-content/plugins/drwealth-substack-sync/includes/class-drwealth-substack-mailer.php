@@ -40,6 +40,7 @@ class DrWealth_Substack_Mailer {
 <h3>Set up your Dr Wealth login</h3>
 <p>Your account will use the same email address as your Substack subscription. Set your password below whenever you’d like to read on the website. You don’t need to do this to keep receiving free emails.</p>
 <p><a href="{reset_link}">Set up my Dr Wealth account</a></p>
+<p>This link works for {reset_validity}. If it has expired, go to the <a href="{login_url}">login page</a> and click “Lost your password?” to get a new one, or email us at <a href="mailto:{sender_email}">{sender_email}</a> and we’ll help you set up your account.</p>
 <p>This is our first step towards bringing Dr Wealth’s services under one account. If you’re also a course student, your course recordings haven’t moved yet. Please continue using your existing course platform.</p>
 <p>Thank you for reading and being part of our community. We look forward to welcoming you to Dr Wealth.</p>
 <p>Alvin Chow<br>Dr Wealth</p>';
@@ -63,6 +64,7 @@ class DrWealth_Substack_Mailer {
 <h3>Set up your Dr Wealth login</h3>
 <p>Your account will use the same email address as your Substack subscription. Click below to set your password.</p>
 <p><a href="{reset_link}">Set up my Dr Wealth account</a></p>
+<p>This link works for {reset_validity}. If it has expired, go to the <a href="{login_url}">login page</a> and click “Lost your password?” to get a new one, or email us at <a href="mailto:{sender_email}">{sender_email}</a> and we’ll help you set up your account.</p>
 <p>Thank you for supporting our work. We look forward to bringing you more articles through one Dr Wealth subscription.</p>
 <p>If you have questions or trouble accessing your account, reply to this email and we’ll help.</p>
 <p>Alvin Chow<br>Dr Wealth</p>';
@@ -228,6 +230,39 @@ class DrWealth_Substack_Mailer {
 	}
 
 	/**
+	 * Activate + email only the given users (ticked in the review table).
+	 * Anyone already emailed is skipped, so a double click can't send twice.
+	 *
+	 * @param int[] $user_ids
+	 * @return array{sent: int, skipped: int, errors: string[]}
+	 */
+	public static function send_selected( $user_ids ) {
+		$result = array(
+			'sent'    => 0,
+			'skipped' => 0,
+			'errors'  => array(),
+		);
+
+		foreach ( array_unique( array_map( 'intval', (array) $user_ids ) ) as $user_id ) {
+			if ( ! $user_id || self::get_emailed_at( $user_id ) || ! get_user_meta( $user_id, DrWealth_Substack_Subscriber_Importer::META_PUBLICATIONS, true ) ) {
+				$result['skipped']++;
+				continue;
+			}
+
+			$sent = self::send_to_user( $user_id );
+
+			if ( is_wp_error( $sent ) ) {
+				$result['errors'][] = 'User #' . $user_id . ': ' . $sent->get_error_message();
+				continue;
+			}
+
+			$result['sent']++;
+		}
+
+		return $result;
+	}
+
+	/**
 	 * How many imported subscribers are still waiting for their welcome
 	 * email (used to show "X pending" next to the batch-send button).
 	 */
@@ -328,9 +363,10 @@ class DrWealth_Substack_Mailer {
 			'{plan}'            => esc_html( $plan_label ),
 			'{expiry}'          => esc_html( $expiry_display ),
 			'{expiry_sentence}' => esc_html( $expiry_sentence ),
-			'{reset_link}'      => esc_url( $test ? wp_lostpassword_url() : self::build_reset_link( $user ) ),
+			'{reset_link}'      => esc_url( $test ? self::lostpassword_url() : self::build_reset_link( $user ) ),
 			'{renewal_note}'    => $renewal_note,
-			'{login_url}'       => esc_url( wp_login_url() ),
+			'{login_url}'       => esc_url( self::login_page_url() ),
+			'{reset_validity}'  => esc_html( self::reset_validity_text() ),
 			'{subscription_url}' => esc_url( home_url( '/category/premium/' ) ),
 			'{brain_url}'        => esc_url( function_exists( 'drwealth_emails_brain_url' ) ? drwealth_emails_brain_url() : home_url( '/brain/' ) ),
 			'{free_unlocks}'    => function_exists( 'drwealth_emails_unlock_allowance' ) ? (int) drwealth_emails_unlock_allowance()['limit'] : 3,
@@ -342,6 +378,18 @@ class DrWealth_Substack_Mailer {
 		return strtr( $template, $replacements );
 	}
 
+	/** How long a password link works, in words (WordPress default is 24 hours). */
+	protected static function reset_validity_text() {
+		$seconds = (int) apply_filters( 'password_reset_expiration', DAY_IN_SECONDS );
+		$days    = (int) round( $seconds / DAY_IN_SECONDS );
+
+		if ( $seconds <= DAY_IN_SECONDS ) {
+			return '24 hours';
+		}
+
+		return $days . ' days';
+	}
+
 	/**
 	 * A direct "set your password" link, using WordPress's own password
 	 * reset flow (same mechanism as the "lost password" link on wp-login.php).
@@ -350,12 +398,36 @@ class DrWealth_Substack_Mailer {
 		$key = get_password_reset_key( $user );
 
 		if ( is_wp_error( $key ) ) {
-			return wp_login_url() . '?action=lostpassword';
+			return self::lostpassword_url();
 		}
 
-		return network_site_url(
-			'wp-login.php?action=rp&key=' . rawurlencode( $key ) . '&login=' . rawurlencode( $user->user_login ),
-			'login'
-		);
+		return self::reset_url( $user, $key );
+	}
+
+	/**
+	 * The "set your password" link for a reset key. Goes to the styled My account page
+	 * (WooCommerce's reset form), not the plain wp-login.php; falls back to wp-login.php
+	 * when WooCommerce isn't there.
+	 */
+	public static function reset_url( $user, $key ) {
+		if ( function_exists( 'wc_get_page_permalink' ) && function_exists( 'wc_get_endpoint_url' ) ) {
+			return add_query_arg(
+				array(
+					'key' => $key,
+					'id'  => $user->ID,
+				),
+				wc_get_endpoint_url( 'lost-password', '', wc_get_page_permalink( 'myaccount' ) )
+			);
+		}
+
+		return network_site_url( 'wp-login.php?action=rp&key=' . rawurlencode( $key ) . '&login=' . rawurlencode( $user->user_login ), 'login' );
+	}
+
+	public static function lostpassword_url() {
+		return function_exists( 'wc_lostpassword_url' ) ? wc_lostpassword_url() : wp_lostpassword_url();
+	}
+
+	public static function login_page_url() {
+		return function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'myaccount' ) : wp_login_url();
 	}
 }
