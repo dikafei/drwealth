@@ -36,6 +36,7 @@ class DrWealth_Substack_Admin {
 		add_action( 'wp_ajax_drwealth_substack_import_one', array( __CLASS__, 'handle_ajax_import_one' ) );
 		add_action( 'admin_post_drwealth_substack_duplicates', array( __CLASS__, 'handle_duplicates' ) );
 		add_action( 'admin_post_drwealth_substack_reclean', array( __CLASS__, 'handle_reclean' ) );
+		add_action( 'admin_post_drwealth_substack_covers', array( __CLASS__, 'handle_covers' ) );
 		add_action( 'show_user_profile', array( __CLASS__, 'render_user_profile_fields' ) );
 		add_action( 'edit_user_profile', array( __CLASS__, 'render_user_profile_fields' ) );
 	}
@@ -104,6 +105,9 @@ class DrWealth_Substack_Admin {
 					Already on the site (left as is): <?php echo count( $result['matched'] ); ?>,
 				<?php endif; ?>
 				Skipped: <?php echo count( $result['skipped'] ); ?>,
+				<?php if ( ! empty( $result['not_paid'] ) ) : ?>
+					Free readers not imported: <?php echo (int) $result['not_paid']; ?>,
+				<?php endif; ?>
 				Errors: <?php echo count( $result['errors'] ); ?>
 			</p>
 			<?php if ( ! empty( $result['errors'] ) ) : ?>
@@ -200,6 +204,7 @@ class DrWealth_Substack_Admin {
 
 		<?php self::render_leftovers_box(); ?>
 		<?php self::render_reclean_box(); ?>
+		<?php self::render_covers_box(); ?>
 
 		<h2>Imported Substack posts</h2>
 		<?php self::render_imported_posts_table(); ?>
@@ -238,6 +243,16 @@ class DrWealth_Substack_Admin {
 							Most recently created subscribers first. Existing WordPress users (matched by email) are updated, not duplicated.
 							Import creates the user and saves the Substack data only. <strong>No membership is created here.</strong>
 							Import both publications' files first; the membership is created later, together with the email (see below).
+						</p>
+					</td>
+				</tr>
+				<tr>
+					<th>Who to import</th>
+					<td>
+						<label><input type="checkbox" name="only_paid" value="1" checked /> Only subscribers with an active paid plan</label>
+						<p class="description">
+							On by default: free Substack readers are not imported (no account is created for them). The limit above then counts paid subscribers only.
+							Untick to import everyone in the file.
 						</p>
 					</td>
 				</tr>
@@ -547,7 +562,8 @@ class DrWealth_Substack_Admin {
 			);
 		}
 
-		$result = DrWealth_Substack_Subscriber_Importer::import_zip( $uploaded, $limit );
+		$only_paid = ! empty( $_POST['only_paid'] );
+		$result    = DrWealth_Substack_Subscriber_Importer::import_zip( $uploaded, $limit, $only_paid );
 
 		if ( file_exists( $uploaded ) ) {
 			wp_delete_file( $uploaded );
@@ -1176,6 +1192,55 @@ class DrWealth_Substack_Admin {
 		$message .= ( $left['posts'] || $left['images'] ) ? sprintf( ' Still to delete: %d post(s), %d image(s). Click "Undo this run" again to continue.', $left['posts'], $left['images'] ) : ' Nothing left from this run.';
 
 		set_transient( self::TRANSIENT_UNDO, array( 'message' => $message, 'is_error' => false ), 5 * MINUTE_IN_SECONDS );
+		wp_safe_redirect( admin_url( 'tools.php?page=drwealth-substack-sync&tab=posts' ) );
+		exit;
+	}
+
+	const TRANSIENT_COVERS = 'drwealth_substack_covers_result';
+
+	/** Box on the Posts tab: use Substack's real cover image as the featured image of imported posts. */
+	protected static function render_covers_box() {
+		$result = get_transient( self::TRANSIENT_COVERS );
+		delete_transient( self::TRANSIENT_COVERS );
+		self::render_simple_notice( $result );
+		?>
+		<h2>Cover images from Substack</h2>
+		<p>
+			The export has no cover image, so imported posts first use the first image in the article as their featured image. This reads each new post's public
+			Substack page, and where the author set a real cover image it is downloaded and used as the featured image instead. Posts with no real cover keep
+			the first image. Only posts the import created are touched. Apply works in short batches: click again until none are left.
+		</p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline">
+			<?php wp_nonce_field( 'drwealth_substack_covers' ); ?>
+			<input type="hidden" name="action" value="drwealth_substack_covers" />
+			<button type="submit" name="mode" value="check" class="button">Check</button>
+			<button type="submit" name="mode" value="apply" class="button button-primary">Apply</button>
+			<button type="submit" name="mode" value="retry" class="button">Retry failed</button>
+		</form>
+		<?php
+	}
+
+	public static function handle_covers() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( 'Not allowed.' );
+		}
+
+		check_admin_referer( 'drwealth_substack_covers' );
+
+		$mode = isset( $_POST['mode'] ) ? sanitize_key( wp_unslash( $_POST['mode'] ) ) : 'check';
+
+		if ( 'retry' === $mode ) {
+			$n       = DrWealth_Substack_Importer::cover_retry_failed();
+			$message = sprintf( '%d failed post(s) will be tried again on the next Apply.', $n );
+		} elseif ( 'apply' === $mode ) {
+			$r       = DrWealth_Substack_Importer::cover_run( true, time() + 20 );
+			$message = sprintf( 'Looked at %d post(s): real cover set on %d (changed %d), no real cover on %d, failed %d. %d still to do (click Apply again until 0).%s', $r['done'] + $r['none'] + $r['failed'], $r['done'], $r['changed'], $r['none'], $r['failed'], $r['left'], ! empty( $r['throttled'] ) ? ' Substack asked us to slow down: wait a minute before the next click.' : '' );
+		} else {
+			$r       = DrWealth_Substack_Importer::cover_run( false );
+			$message = sprintf( '%d new post(s) still to look up.', $r['found'] );
+		}
+
+		set_transient( self::TRANSIENT_COVERS, array( 'message' => $message, 'is_error' => false ), 5 * MINUTE_IN_SECONDS );
 		wp_safe_redirect( admin_url( 'tools.php?page=drwealth-substack-sync&tab=posts' ) );
 		exit;
 	}

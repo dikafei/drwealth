@@ -70,13 +70,14 @@ class DrWealth_Substack_Subscriber_Importer {
 	 *     @type array $errors  Human-readable error strings.
 	 * }
 	 */
-	public static function import_zip( $zip_path, $limit = 10 ) {
+	public static function import_zip( $zip_path, $limit = 10, $only_paid = true ) {
 
 		$result = array(
-			'created' => 0,
-			'updated' => 0,
-			'skipped' => array(),
-			'errors'  => array(),
+			'created'  => 0,
+			'updated'  => 0,
+			'skipped'  => array(),
+			'errors'   => array(),
+			'not_paid' => 0,
 		);
 
 		if ( ! self::memberships_available() ) {
@@ -106,6 +107,22 @@ class DrWealth_Substack_Subscriber_Importer {
 		// isn't guaranteed to be chronological, and re-sorting also made the
 		// importer fragile to date-format changes (e.g. a file re-saved in
 		// Excel). "Limit" means the first N rows of the file, full stop.
+		// Free (inactive) Substack readers are not imported: keep only active paid rows BEFORE the limit
+		// is applied, so "first N" means the first N paid subscribers.
+		if ( $only_paid ) {
+			$paid = array();
+
+			foreach ( $rows as $row ) {
+				if ( isset( $row['active_subscription'] ) && 'true' === strtolower( trim( $row['active_subscription'] ) ) ) {
+					$paid[] = $row;
+				} else {
+					$result['not_paid']++;
+				}
+			}
+
+			$rows = $paid;
+		}
+
 		$limit = max( 1, min( 1000, (int) $limit ) );
 		$rows  = array_slice( $rows, 0, $limit );
 
@@ -464,6 +481,11 @@ class DrWealth_Substack_Subscriber_Importer {
 		);
 
 		remove_filter( 'pre_http_request', $block, 9999 );
+
+		// Imported readers are not "just signed up": no automatic first-article unlock when they log in later.
+		if ( ! is_wp_error( $user_id ) ) {
+			delete_user_meta( $user_id, 'drwealth_signup_at' );
+		}
 
 		return $user_id;
 	}

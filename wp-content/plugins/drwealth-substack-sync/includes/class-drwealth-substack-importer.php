@@ -492,7 +492,7 @@ class DrWealth_Substack_Importer {
 		$ids = $wpdb->get_col( // phpcs:ignore WordPress.DB
 			"SELECT ID FROM {$wpdb->posts}
 			WHERE post_type = 'post' AND post_status NOT IN ('trash','auto-draft')
-			AND ( post_content LIKE '%substack.com/p/%' OR post_content LIKE '%dr-wealth.mn.co%'
+			AND ( post_content LIKE '%substack.com/p/%' OR post_content LIKE '%dr-wealth.mn.co%' OR post_content LIKE '%image-link-expand%'
 				OR post_content LIKE '%substackcdn.com%' OR post_content LIKE '%substack-post-media%' )
 			ORDER BY ID"
 		);
@@ -526,6 +526,10 @@ class DrWealth_Substack_Importer {
 
 		// Mighty Networks community links: remove the link, keep the text.
 		$content = preg_replace( '#<a\b[^>]*\bhref="https?://dr-wealth\.mn\.co[^"]*"[^>]*>(.*?)</a>#is', '$1', $content );
+
+		// Substack's image toolbar (restack / view-image buttons): their icons are gone, so only empty pills are left.
+		$content = preg_replace( '#<div class="image-link-expand">\s*<div[^>]*>.*?</div>\s*</div>#is', '', $content );
+		$content = preg_replace( '#<button\b[^>]*\b(?:restack-image|view-image)\b[^>]*>\s*</button>#is', '', $content );
 
 		if ( ! $created || ! $download ) {
 			if ( $created && ! $download && preg_match( '#substackcdn\.com|substack-post-media#i', $content ) ) {
@@ -603,6 +607,149 @@ class DrWealth_Substack_Importer {
 		self::end_import_guards();
 
 		return array( 'changed' => $changed, 'left' => count( self::reclean_candidates() ), 'found' => count( $ids ) );
+	}
+
+	/* ------------------------------------------------------------ Real cover images */
+
+	const META_COVER = '_drwealth_substack_cover'; // done | none | failed.
+
+	/** New (import-created) posts whose cover image has not been looked up yet. */
+	public static function cover_candidates() {
+		global $wpdb;
+
+		return array_map(
+			'intval',
+			$wpdb->get_col( // phpcs:ignore WordPress.DB
+				$wpdb->prepare(
+					"SELECT p.ID FROM {$wpdb->posts} p
+					JOIN {$wpdb->postmeta} o ON o.post_id = p.ID AND o.meta_key = %s AND o.meta_value = 'created'
+					JOIN {$wpdb->postmeta} pub ON pub.post_id = p.ID AND pub.meta_key = %s
+					LEFT JOIN {$wpdb->postmeta} c ON c.post_id = p.ID AND c.meta_key = %s
+					WHERE p.post_type = 'post' AND p.post_status NOT IN ('trash','auto-draft')
+					AND c.meta_value IS NULL
+					ORDER BY p.ID",
+					DRWEALTH_SUBSTACK_ORIGIN_META,
+					self::META_PUBLICATION,
+					self::META_COVER
+				)
+			)
+		);
+	}
+
+	/**
+	 * The cover image Substack shows for a post (og:image of its public page), if it is a real
+	 * uploaded image and not a generated title card. '' when there is none.
+	 *
+	 * @return string|WP_Error
+	 */
+	protected static function fetch_cover_url( $post_id ) {
+		$pub  = get_post_meta( $post_id, self::META_PUBLICATION, true );
+		$slug = get_post_field( 'post_name', $post_id );
+		$host = 'growthdragons' === $pub ? 'growthdragons.substack.com' : 'finbiteinsights.substack.com';
+
+		$r = wp_remote_get( 'https://' . $host . '/p/' . rawurlencode( $slug ), array( 'timeout' => 20, 'redirection' => 3 ) );
+
+		if ( is_wp_error( $r ) ) {
+			return $r;
+		}
+
+		if ( 200 !== (int) wp_remote_retrieve_response_code( $r ) ) {
+			return new WP_Error( 'cover_http', 'HTTP ' . wp_remote_retrieve_response_code( $r ) );
+		}
+
+		$html = wp_remote_retrieve_body( $r );
+
+		if ( ! preg_match( '#<meta[^>]+property="og:image"[^>]+content="([^"]+)"#i', $html, $m ) && ! preg_match( '#<meta[^>]+content="([^"]+)"[^>]+property="og:image"#i', $html, $m ) ) {
+			return '';
+		}
+
+		$url = html_entity_decode( $m[1], ENT_QUOTES );
+
+		if ( preg_match( '#substackcdn\.com/image/fetch/[^/]*/(https?%3A.+)$#i', $url, $o ) ) {
+			$url = rawurldecode( $o[1] );
+		}
+
+		// Only real uploaded images (S3), not generated title cards.
+		return preg_match( '#substack-post-media[^/]*\.amazonaws\.com/#i', $url ) ? esc_url_raw( $url ) : '';
+	}
+
+	/**
+	 * Set the real Substack cover as the featured image of import-created posts, in short batches.
+	 * Posts with no real cover keep the first-image fallback.
+	 *
+	 * @return array{done:int, changed:int, none:int, failed:int, left:int, found:int}
+	 */
+	public static function cover_run( $apply, $deadline = 0 ) {
+		$ids = self::cover_candidates();
+		$res = array( 'done' => 0, 'changed' => 0, 'none' => 0, 'failed' => 0, 'left' => count( $ids ), 'found' => count( $ids ) );
+
+		if ( ! $apply ) {
+			return $res;
+		}
+
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/media.php';
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+
+		self::$run_id = '';
+		self::begin_import_guards();
+
+		foreach ( $ids as $id ) {
+			if ( $deadline && time() > $deadline ) {
+				break;
+			}
+
+			$url = self::fetch_cover_url( $id );
+
+			if ( is_wp_error( $url ) ) {
+				// Substack is slowing us down (429/403/5xx or a timeout): stop here and leave this post for the next click.
+				if ( preg_match( '/HTTP (429|403|5\d\d)/', $url->get_error_message() ) || 'http_request_failed' === $url->get_error_code() ) {
+					$res['throttled'] = true;
+					break;
+				}
+
+				update_post_meta( $id, self::META_COVER, 'failed' );
+				$res['failed']++;
+				continue;
+			}
+
+			if ( '' === $url ) {
+				update_post_meta( $id, self::META_COVER, 'none' );
+				$res['none']++;
+				usleep( 700000 );
+				continue;
+			}
+
+			$att = self::sideload_once( $url, $id );
+
+			if ( ! $att ) {
+				update_post_meta( $id, self::META_COVER, 'failed' );
+				$res['failed']++;
+				continue;
+			}
+
+			if ( (int) get_post_thumbnail_id( $id ) !== (int) $att ) {
+				set_post_thumbnail( $id, $att );
+				$res['changed']++;
+			}
+
+			update_post_meta( $id, self::META_COVER, 'done' );
+			$res['done']++;
+			usleep( 700000 ); // Be gentle with Substack.
+		}
+
+		self::end_import_guards();
+
+		$res['left'] = count( self::cover_candidates() );
+
+		return $res;
+	}
+
+	/** Forget earlier failures so the next run tries those posts again. */
+	public static function cover_retry_failed() {
+		global $wpdb;
+
+		return (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE meta_key = %s AND meta_value = 'failed'", self::META_COVER ) ); // phpcs:ignore WordPress.DB
 	}
 
 	/**
@@ -922,7 +1069,7 @@ class DrWealth_Substack_Importer {
 		}
 
 		$xpath   = new DOMXPath( $doc );
-		$classes = array( 'button-wrapper', 'paywall-jump', 'subscription-widget-wrap', 'subscription-widget-wrap-editor', 'subscribe-widget', 'captioned-button-wrap', 'share-widget' );
+		$classes = array( 'button-wrapper', 'paywall-jump', 'subscription-widget-wrap', 'subscription-widget-wrap-editor', 'subscribe-widget', 'captioned-button-wrap', 'share-widget', 'image-link-expand' );
 		$tests   = array();
 
 		foreach ( $classes as $class ) {

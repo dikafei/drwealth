@@ -314,7 +314,7 @@ class DrWealth_Substack_Mailer {
 		} else {
 			$renewal_note = '<h3>When your subscription time runs out</h3>'
 				. '<p>You don’t need to do anything today, and nothing will be charged automatically. When your time is up and you’d like to continue, '
-				. 'choose a plan (monthly or yearly) on our <a href="' . esc_url( home_url( '/subscription/' ) ) . '">subscription page</a> and check out using this same email address. '
+				. 'choose a plan (monthly or yearly) on our <a href="' . esc_url( home_url( '/category/premium/' ) ) . '">subscription page</a> and check out using this same email address. '
 				. 'Your new plan continues on your existing Dr Wealth account.</p>';
 		}
 
@@ -331,7 +331,7 @@ class DrWealth_Substack_Mailer {
 			'{reset_link}'      => esc_url( $test ? wp_lostpassword_url() : self::build_reset_link( $user ) ),
 			'{renewal_note}'    => $renewal_note,
 			'{login_url}'       => esc_url( wp_login_url() ),
-			'{subscription_url}' => esc_url( home_url( '/subscription/' ) ),
+			'{subscription_url}' => esc_url( home_url( '/category/premium/' ) ),
 			'{brain_url}'        => esc_url( function_exists( 'drwealth_emails_brain_url' ) ? drwealth_emails_brain_url() : home_url( '/brain/' ) ),
 			'{free_unlocks}'    => function_exists( 'drwealth_emails_unlock_allowance' ) ? (int) drwealth_emails_unlock_allowance()['limit'] : 3,
 			'{unlock_period}'   => function_exists( 'drwealth_emails_unlock_allowance' ) ? esc_html( drwealth_emails_unlock_allowance()['period'] ) : 'a month',

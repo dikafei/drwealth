@@ -218,6 +218,61 @@ add_action(
 	}
 );
 
+/* ------------------------------------------- Open the article right after sign-up */
+
+/**
+ * A reader who has just created an account (form or Google) and comes back to a Premium
+ * article gets that article unlocked automatically, using one of their free articles.
+ * Only the first Premium article they open within 30 minutes of signing up; later logins
+ * and visits are untouched. Turn off with: add_filter( 'drwealth_unlock_after_signup', '__return_false' );
+ */
+add_action(
+	'user_register',
+	function ( $user_id ) {
+		update_user_meta( $user_id, 'drwealth_signup_at', time() );
+	}
+);
+
+add_action(
+	'template_redirect',
+	function () {
+		if ( ! is_singular() || ! is_user_logged_in() || ! apply_filters( 'drwealth_unlock_after_signup', true ) ) {
+			return;
+		}
+
+		$user_id = get_current_user_id();
+		$at      = (int) get_user_meta( $user_id, 'drwealth_signup_at', true );
+
+		if ( ! $at ) {
+			return;
+		}
+
+		if ( time() - $at > 30 * MINUTE_IN_SECONDS ) {
+			delete_user_meta( $user_id, 'drwealth_signup_at' );
+			return;
+		}
+
+		$post_id = get_queried_object_id();
+
+		// Not a Premium article they are blocked from: keep waiting for the first one.
+		if ( ! $post_id || ! drwealth_unlocks_can_unlock_now( $post_id, $user_id ) ) {
+			return;
+		}
+
+		delete_user_meta( $user_id, 'drwealth_signup_at' ); // Only this first return.
+
+		if ( drwealth_user_has_unlocked( $post_id, $user_id ) || drwealth_unlocks_remaining( $user_id ) < 1 ) {
+			return;
+		}
+
+		$all             = get_user_meta( $user_id, DRWEALTH_UNLOCKS_META, true );
+		$all             = is_array( $all ) ? $all : array();
+		$all[ $post_id ] = drwealth_unlocks_period_key();
+		update_user_meta( $user_id, DRWEALTH_UNLOCKS_META, $all );
+	},
+	0
+);
+
 /* ----------------------------------------------------------- Front end */
 
 /**
@@ -297,17 +352,20 @@ function drwealth_unlocks_box_html( $post_id, $user_id ) {
 	?>
 	<div class="drwealth-unlock-box" style="margin:0 0 24px;padding:16px 20px;border:1px solid #e5d3c8;border-left:4px solid #D26133;border-radius:8px;background:#fdf6f2;text-align:center;">
 		<?php if ( $remaining > 0 ) : ?>
-			<p><strong>You have <?php echo (int) $remaining; ?> of <?php echo (int) $s['limit']; ?> free article unlocks left<?php echo esc_html( $per ); ?>.</strong></p>
+			<p><strong>You can read <?php echo (int) $remaining; ?> Premium article<?php echo 1 === $remaining ? '' : 's'; ?> free<?php echo 'total' === $s['period'] ? '' : ' each month'; ?>.</strong></p>
 			<form method="post" class="drwealth-unlock-form" data-post="<?php echo (int) $post_id; ?>" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="drwealth_unlock_post" />
 				<input type="hidden" name="post_id" value="<?php echo (int) $post_id; ?>" />
 				<?php wp_nonce_field( 'drwealth_unlock_' . $post_id ); ?>
-				<button type="submit" class="button">Unlock this article</button>
+				<button type="submit" class="button">Read this article free</button>
 			</form>
 		<?php else : ?>
-			<?php $reset = drwealth_unlocks_reset_date(); ?>
-				<p><strong>You've used all <?php echo (int) $s['limit']; ?> of your free article unlocks<?php echo esc_html( $per ); ?>.</strong>
-					<?php echo $reset ? 'They reset on ' . esc_html( $reset ) . '. ' : ''; ?>Subscribe to keep reading now.</p>
+			<?php
+			$reset = drwealth_unlocks_reset_date();
+			$many  = (int) $s['limit'] > 1;
+			?>
+				<p><strong>You've read your free article<?php echo $many ? 's' : ''; ?><?php echo esc_html( 'total' === $s['period'] ? '' : ' for this month' ); ?>.</strong>
+					<?php echo $reset ? 'Your next one is ready on ' . esc_html( $reset ) . '.' : ''; ?></p>
 		<?php endif; ?>
 	</div>
 	<?php

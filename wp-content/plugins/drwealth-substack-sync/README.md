@@ -36,6 +36,8 @@ For each of those rows, the plugin:
 1. Upload the `.zip` and set how many subscribers to import (default 10) — this is the first N rows of `email_list*.csv`, top to bottom, not a running total added on top of previous imports.
 2. Click **Import Subscribers**.
 
+**Only active paid subscribers are imported by default** (checkbox "Only subscribers with an active paid plan", on). Free Substack readers get no account, and the limit counts paid subscribers only. Untick it to import everyone in the file.
+
 There's no publication picker on this tab. Each export zip is assumed to contain exactly one `email_list.<publication>.csv` (that's how Substack's per-publication export works), and the publication is auto-detected from that filename, kept only as a historical label. The same person will often get imported twice over time — once from each publication's export — which the "highest tier wins" logic below is built to handle.
 
 For each row, the plugin:

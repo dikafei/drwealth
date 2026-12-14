@@ -569,7 +569,10 @@ function dw_sync_set_terms( $post_id, $terms ) {
 /* ------------------------------------------------------------ One post sync */
 
 function dw_sync_is_substack( $post_id ) {
-	return (bool) get_post_meta( $post_id, '_drwealth_substack_post_id', true );
+	// Only posts the Substack import CREATED. Older live posts that the import merely matched
+	// (linked to a Substack ID, left untouched) are ordinary live posts and must stay syncable.
+	return (bool) get_post_meta( $post_id, '_drwealth_substack_post_id', true )
+		&& 'created' === get_post_meta( $post_id, '_drwealth_substack_origin', true );
 }
 
 /** @return array{0:int,1:bool} local post ID (0 = none), already linked to this live ID? */
@@ -639,6 +642,23 @@ function dw_sync_process_post( $P, $force = false ) {
 	$s = dw_sync_settings();
 
 	list( $local, $linked ) = dw_sync_find_local( $P );
+
+	// Binned on staging on purpose (a test post, or a post kept out of the site): do not bring it back.
+	// Posts the sync itself trashed because live removed them (_dw_removed_on_live) are not covered by this.
+	if ( ! $local && ! $force ) {
+		$bin = get_posts( array( 'post_type' => $P['type'], 'post_status' => 'trash', 'meta_key' => '_dw_live_id', 'meta_value' => (int) $P['id'], 'numberposts' => 1, 'fields' => 'ids', 'suppress_filters' => true ) ); // phpcs:ignore WordPress.DB
+		$same = get_post( (int) $P['id'] );
+
+		if ( ! $bin && $same && 'trash' === $same->post_status && $same->post_type === $P['type'] && ! empty( $P['title'] ) && 0 === strcasecmp( trim( $same->post_title ), trim( $P['title'] ) ) ) {
+			$bin = array( (int) $same->ID );
+		}
+
+		if ( $bin && ! get_post_meta( (int) $bin[0], '_dw_removed_on_live', true ) ) {
+			dw_sync_log( 'info', $P['id'], (int) $bin[0], 'Skipped: this post is in the staging Trash, so it stays out. "' . $P['title'] . '"' );
+
+			return 'skipped';
+		}
+	}
 
 	if ( $local && $linked && ! $force && get_post_meta( $local, '_dw_live_hash', true ) === $P['hash'] ) {
 		return 'skipped'; // Untouched on live: leave it alone.

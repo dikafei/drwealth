@@ -424,7 +424,8 @@ dw_sync_action(
 			$linked[ (int) $l->meta_value ] = (int) $l->post_id;
 		}
 
-		$substack = array_flip( array_map( 'intval', $wpdb->get_col( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_drwealth_substack_post_id'" ) ) ); // phpcs:ignore WordPress.DB
+		// Only posts the Substack import created (older live posts it merely matched stay syncable).
+		$substack = array_flip( array_map( 'intval', $wpdb->get_col( "SELECT s.post_id FROM {$wpdb->postmeta} s JOIN {$wpdb->postmeta} o ON o.post_id = s.post_id AND o.meta_key = '_drwealth_substack_origin' AND o.meta_value = 'created' WHERE s.meta_key = '_drwealth_substack_post_id'" ) ) ); // phpcs:ignore WordPress.DB
 		$in       = implode( ',', array_fill( 0, count( $types ), '%s' ) );
 		$local    = array();
 
@@ -579,17 +580,7 @@ function dw_sync_retired_actions() {
 		'dw_sync_subs_check',
 		'dw_sync_subs_inspect',
 		'dw_sync_subs_delete',
-		'dw_sync_audit',
-		'dw_sync_tables_check',
-		'dw_sync_tables_copy',
-		'dw_sync_drafts_check',
-		'dw_sync_drafts_compare',
-		'dw_sync_drafts_import',
-		'dw_sync_sitemap_now',
 		'dw_sync_rollout_audit',
-		'dw_sync_author_photos',
-		'dw_sync_removed_check',
-		'dw_sync_removed_apply',
 	);
 }
 
