@@ -130,6 +130,11 @@ class DrWealth_Substack_Mailer {
 		$plan    = $plan ? $plan : DrWealth_Substack_Subscriber_Importer::plan_activation( $user_id );
 		$variant = DrWealth_Substack_Subscriber_Importer::MEMBERSHIP_PLAN_FREE_SLUG === $plan['slug'] ? self::VARIANT_FREE : self::VARIANT_PAID;
 
+		// The Free migration email is never sent (free readers get the Substack post instead).
+		if ( self::VARIANT_FREE === $variant && apply_filters( 'drwealth_substack_block_free_email', true ) ) {
+			return new WP_Error( 'free_blocked', 'No paid time left: the Free email is not sent and nothing was changed.' );
+		}
+
 		$raw_body = self::get_body( $variant );
 
 		// Safety: never send an email that still contains an unfilled

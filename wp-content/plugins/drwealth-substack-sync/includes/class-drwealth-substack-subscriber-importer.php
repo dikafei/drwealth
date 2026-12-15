@@ -121,7 +121,20 @@ class DrWealth_Substack_Subscriber_Importer {
 				}
 			}
 
-			$rows = $paid;
+			// Also leave out paid rows that have already expired.
+			$kept = array();
+
+			foreach ( $paid as $row ) {
+				$ts = ! empty( $row['expiry'] ) ? strtotime( $row['expiry'] ) : false;
+
+				if ( $ts && $ts < time() - (int) apply_filters( 'drwealth_substack_recent_expiry_days', 0 ) * DAY_IN_SECONDS ) {
+					$result['not_paid']++;
+				} else {
+					$kept[] = $row;
+				}
+			}
+
+			$rows = $kept;
 		}
 
 		self::maybe_install();
@@ -446,6 +459,17 @@ class DrWealth_Substack_Subscriber_Importer {
 
 			unset( $groups[ $email ] ); // A repeated email in the same request is only done once.
 
+			// Nobody with no paid time left is processed: no account, no membership, and the Free email is never sent.
+			if ( apply_filters( 'drwealth_substack_skip_free', true ) ) {
+				$override = self::override_of( $rows );
+				$preview  = $override ? self::override_plan( $override ) : self::preview_rows( $rows );
+
+				if ( self::MEMBERSHIP_PLAN_FREE_SLUG === $preview['slug'] ) {
+					$result['errors'][] = $email . ': no paid time left, skipped (nothing created, no email sent).';
+					continue;
+				}
+			}
+
 			$user = get_user_by( 'email', $email );
 
 			if ( $user ) {
@@ -498,8 +522,8 @@ class DrWealth_Substack_Subscriber_Importer {
 	 * publication they were imported from. Pure calculation: changes nothing.
 	 *
 	 * - Otherwise the remaining time on each active paid plan (expiry minus now) is
-	 *   added together, counted from $now, plus a 2 week buffer (filter
-	 *   drwealth_substack_buffer_days), ending at the end of that day. Plans already past their expiry add nothing.
+	 *   added together, counted from $now, as is (no bonus days; filter drwealth_substack_buffer_days), ending at the end of that day.
+	 *   A plan that already expired is skipped (filter drwealth_substack_recent_expiry_days sets a grace window). Plans already past their expiry add nothing.
 	 * - An active plan with no usable expiry date: Premium with no end date.
 	 * - Nothing paid left: Free.
 	 *
@@ -525,7 +549,9 @@ class DrWealth_Substack_Subscriber_Importer {
 		$now       = $now ? (int) $now : time();
 		$lifetime  = false;
 		$open      = false;
+		$grace     = false;
 		$remaining = 0;
+		$recent    = (int) apply_filters( 'drwealth_substack_recent_expiry_days', 0 );
 
 		foreach ( $entries as $e ) {
 			$slug = $e['tier'];
@@ -542,6 +568,8 @@ class DrWealth_Substack_Subscriber_Importer {
 					$open = true;
 				} elseif ( $ts > $now ) {
 					$remaining += $ts - $now;
+				} elseif ( ( $now - $ts ) <= $recent * DAY_IN_SECONDS ) {
+					$grace = true; // Expired recently: still gets the 14 day buffer.
 				}
 			}
 		}
@@ -556,9 +584,9 @@ class DrWealth_Substack_Subscriber_Importer {
 
 		if ( $lifetime ) {
 			$out['slug'] = self::MEMBERSHIP_PLAN_PREMIUM_LIFETIME_SLUG;
-		} elseif ( $remaining > 0 ) {
-			// Buffer: 2 extra weeks after the combined time (spreads renewals out, instead of piling them up at month end).
-			$buffer_days = (int) apply_filters( 'drwealth_substack_buffer_days', 14 );
+		} elseif ( $remaining > 0 || $grace ) {
+			// No bonus days by default: Substack's own expiry already includes about 2 weeks of grace after the paid month. Filter to add days.
+			$buffer_days = (int) apply_filters( 'drwealth_substack_buffer_days', 0 );
 			$end         = ( new DateTime( '@' . ( $now + $remaining + $buffer_days * DAY_IN_SECONDS ) ) )->setTimezone( wp_timezone() );
 			$end->setTime( 23, 59, 59 );
 
@@ -835,7 +863,8 @@ class DrWealth_Substack_Subscriber_Importer {
 		if ( $is_lifetime ) {
 			$membership->set_end_date( '' ); // Lifetime never expires.
 		} elseif ( $end_date ) {
-			$membership->set_end_date( $end_date );
+			// Memberships stores end dates in UTC; our end date is site time (Singapore), so convert it.
+			$membership->set_end_date( get_gmt_from_date( $end_date ) );
 		}
 	}
 

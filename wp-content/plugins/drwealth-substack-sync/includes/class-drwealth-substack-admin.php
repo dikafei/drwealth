@@ -336,7 +336,28 @@ class DrWealth_Substack_Admin {
 
 		$all   = $params ? $wpdb->get_results( $wpdb->prepare( $sql, $params ) ) : $wpdb->get_results( $sql ); // phpcs:ignore
 		$total = count( $all );
-		$page  = array_slice( $all, ( $paged - 1 ) * $per_page, $per_page );
+
+		// Soonest "Expires on" first (people with no end date go last); "sort=email" gives A to Z.
+		$sort = isset( $_GET['so'] ) ? sanitize_key( $_GET['so'] ) : 'expires'; // phpcs:ignore WordPress.Security.NonceVerification
+
+		if ( 'email' !== $sort && $all ) {
+			$everyone = DrWealth_Substack_Subscriber_Importer::staged_rows_for( wp_list_pluck( $all, 'email' ) );
+
+			foreach ( $all as $person ) {
+				$stored = ! empty( $person->processed_at ) && $person->user_id ? DrWealth_Substack_Subscriber_Importer::get_activation( (int) $person->user_id ) : false;
+				$info   = $stored ? $stored : DrWealth_Substack_Subscriber_Importer::preview_rows( isset( $everyone[ $person->email ] ) ? $everyone[ $person->email ] : array() );
+				$person->sort_end = ! empty( $info['end'] ) ? strtotime( $info['end'] ) : PHP_INT_MAX;
+			}
+
+			usort(
+				$all,
+				function ( $a, $b ) {
+					return $a->sort_end === $b->sort_end ? strcmp( $a->email, $b->email ) : ( $a->sort_end < $b->sort_end ? -1 : 1 );
+				}
+			);
+		}
+
+		$page   = array_slice( $all, ( $paged - 1 ) * $per_page, $per_page );
 		$rowsby = DrWealth_Substack_Subscriber_Importer::staged_rows_for( wp_list_pluck( $page, 'email' ) );
 		$base   = admin_url( 'tools.php?page=drwealth-substack-sync&tab=subscribers' );
 		?>
@@ -347,6 +368,10 @@ class DrWealth_Substack_Admin {
 				<option value="pending" <?php selected( $filter, 'pending' ); ?>>Not processed yet</option>
 				<option value="done" <?php selected( $filter, 'done' ); ?>>Already processed</option>
 				<option value="all" <?php selected( $filter, 'all' ); ?>>Everyone</option>
+			</select>
+			<select name="so">
+				<option value="expires" <?php selected( $sort, 'expires' ); ?>>Sort: expires soonest first</option>
+				<option value="email" <?php selected( $sort, 'email' ); ?>>Sort: email A to Z</option>
 			</select>
 			<input type="search" name="ss" value="<?php echo esc_attr( $search ); ?>" placeholder="Search email" />
 			<button type="submit" class="button">Filter</button>
@@ -389,7 +414,7 @@ class DrWealth_Substack_Admin {
 						foreach ( $rows as $r ) {
 							$ts            = $r->expiry ? strtotime( $r->expiry ) : false;
 							$plan_bits[]   = $r->publication . ': ' . ( $r->plan ? $r->plan : '-' ) . ( $r->is_active ? ' (active)' : '' );
-							$expiry_bits[] = $ts ? date_i18n( 'j M Y', $ts ) : '-';
+							$expiry_bits[] = $ts ? wp_date( 'j M Y, g:i a', $ts ) : '-'; // Site time (Singapore), same as "Expires on".
 						}
 
 						$done   = ! empty( $person->processed_at );
@@ -426,7 +451,7 @@ class DrWealth_Substack_Admin {
 		if ( $pages > 1 ) {
 			echo '<p>';
 			for ( $i = 1; $i <= $pages; $i++ ) {
-				$url = add_query_arg( array( 'sf' => $filter, 'ss' => $search, 'sp' => $i ), $base );
+				$url = add_query_arg( array( 'sf' => $filter, 'ss' => $search, 'so' => $sort, 'sp' => $i ), $base );
 				echo $i === $paged ? '<strong>' . (int) $i . '</strong> ' : '<a href="' . esc_url( $url ) . '">' . (int) $i . '</a> ';
 			}
 			echo '</p>';
@@ -453,13 +478,12 @@ class DrWealth_Substack_Admin {
 		self::render_simple_notice( $result );
 
 		$variants = array(
-			DrWealth_Substack_Mailer::VARIANT_FREE => 'Free members email',
 			DrWealth_Substack_Mailer::VARIANT_PAID => 'Paid members email',
 		);
 		?>
 		<p class="description">
-			The migration email — sent from the Subscribers tab, either one at a time or in a batch, never automatically on import.
-			Each person gets the <strong>Free</strong> or <strong>Paid</strong> version depending on the plan they end up on.
+			The migration email for paid members, sent from the Subscribers tab to the people you tick, never automatically on import.
+			There is no Free version: people with no paid time left are not processed and get nothing.
 			Placeholders: <code>{first_name}</code>, <code>{display_name}</code>, <code>{email}</code>,
 			<code>{plan}</code>, <code>{expiry}</code>, <code>{reset_link}</code>, <code>{reset_validity}</code>, <code>{login_url}</code>,
 			<code>{subscription_url}</code>, <code>{sender_email}</code>, <code>{free_unlocks}</code>, <code>{unlock_period}</code>, <code>{site_name}</code>.
@@ -496,7 +520,7 @@ class DrWealth_Substack_Admin {
 
 			<?php submit_button( 'Save Email Templates' ); ?>
 		</form>
-		<?php drwealth_emails_render_test_form( array( 'migration_free' => 'Send test: Free email', 'migration_paid' => 'Send test: Paid email' ), 'email' ); ?>
+		<?php drwealth_emails_render_test_form( array( 'migration_paid' => 'Send test: Paid email' ), 'email' ); ?>
 		<?php
 	}
 
@@ -656,7 +680,7 @@ class DrWealth_Substack_Admin {
 
 		check_admin_referer( self::NONCE_ACTION_EMAIL_SETTINGS );
 
-		foreach ( array( DrWealth_Substack_Mailer::VARIANT_FREE, DrWealth_Substack_Mailer::VARIANT_PAID ) as $variant ) {
+		foreach ( array( DrWealth_Substack_Mailer::VARIANT_PAID ) as $variant ) {
 			$subject = isset( $_POST[ 'subject_' . $variant ] ) ? sanitize_text_field( wp_unslash( $_POST[ 'subject_' . $variant ] ) ) : '';
 			$body    = isset( $_POST[ 'body_' . $variant ] ) ? wp_kses_post( wp_unslash( $_POST[ 'body_' . $variant ] ) ) : '';
 
