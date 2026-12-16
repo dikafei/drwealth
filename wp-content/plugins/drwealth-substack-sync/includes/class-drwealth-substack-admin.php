@@ -312,6 +312,95 @@ class DrWealth_Substack_Admin {
 		<?php
 	}
 
+	/**
+	 * What WordPress already knows about a processed person (read only, nothing is stored).
+	 *
+	 * state: 'nomail' (no email sent yet), 'nopass' (email sent, password not set yet), 'pass' (password set).
+	 *
+	 * @param int $user_id User ID.
+	 * @return array{state:string,seen:bool,lines:string[]}
+	 */
+	protected static function activity_of( $user_id ) {
+		global $wpdb;
+
+		$out  = array( 'state' => 'nomail', 'seen' => false, 'ts' => 0, 'lines' => array() );
+		$user = $user_id ? get_userdata( (int) $user_id ) : false;
+
+		if ( ! $user ) {
+			$out['lines'][] = 'Account not found';
+			return $out;
+		}
+
+		$emailed = get_user_meta( $user->ID, DrWealth_Substack_Mailer::META_EMAILED_AT, true );
+		$key     = isset( $user->user_activation_key ) ? (string) $user->user_activation_key : '';
+
+		if ( ! $emailed ) {
+			$out['lines'][] = 'Email not sent yet';
+		} elseif ( '' === $key ) {
+			// WordPress clears the reset key when a password is set (via the link or from the profile).
+			$out['state']   = 'pass';
+			$out['lines'][] = 'Password set';
+		} else {
+			$out['state'] = 'nopass';
+			$parts        = explode( ':', $key, 2 );
+			$asked        = ctype_digit( $parts[0] ) ? (int) $parts[0] : 0;
+			$valid_for    = (int) apply_filters( 'password_reset_expiration', DAY_IN_SECONDS );
+
+			if ( $asked && ( $asked + $valid_for ) < time() ) {
+				$out['lines'][] = 'No password yet (link expired)';
+			} else {
+				$out['lines'][] = 'No password yet (link still valid)';
+			}
+		}
+
+		$visited = get_user_meta( $user->ID, '_drwealth_reset_link_first_visit', true );
+
+		$visited_ts = $visited ? (int) strtotime( get_gmt_from_date( $visited, 'Y-m-d H:i:s' ) . ' UTC' ) : 0;
+
+		if ( $emailed ) {
+			$out['lines'][] = $visited ? 'Opened password link ' . mysql2date( 'j M Y, g:i a', $visited ) : 'Password link not opened yet';
+		}
+
+		// Last time they were active on the shop side (WooCommerce keeps this, about once a day).
+		$last = (int) get_user_meta( $user->ID, 'wc_last_active', true );
+
+		// Newest login among sessions that have not expired yet.
+		$tokens = class_exists( 'WP_Session_Tokens' ) ? WP_Session_Tokens::get_instance( $user->ID )->get_all() : array();
+
+		foreach ( $tokens as $t ) {
+			if ( ! empty( $t['login'] ) && (int) $t['login'] > $last ) {
+				$last = (int) $t['login'];
+			}
+		}
+
+		$out['ts'] = max( (int) $last, $visited_ts ); // Newest sign of life: last seen or password link opened.
+
+		if ( $last ) {
+			$out['seen']    = true;
+			$out['lines'][] = 'Last seen ' . wp_date( 'j M Y', $last );
+		} elseif ( $emailed ) {
+			$out['lines'][] = 'Not seen yet';
+		}
+
+		// Google / Facebook sign-in (Nextend keeps one row per linked account).
+		static $social = null;
+
+		if ( null === $social ) {
+			$tbl    = $wpdb->prefix . 'social_users';
+			$social = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $tbl ) ) === $tbl ? $tbl : '';
+		}
+
+		if ( $social ) {
+			$types = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT type FROM $social WHERE ID = %d", $user->ID ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+			if ( $types ) {
+				$out['lines'][] = 'Linked: ' . implode( ', ', array_map( 'ucfirst', $types ) );
+			}
+		}
+
+		return $out;
+	}
+
 	protected static function render_imported_subscribers_table() {
 		global $wpdb;
 
@@ -331,16 +420,39 @@ class DrWealth_Substack_Admin {
 			$params[] = '%' . $wpdb->esc_like( strtolower( $search ) ) . '%';
 		}
 
-		$having = 'pending' === $filter ? 'HAVING MAX(processed_at) IS NULL' : ( 'done' === $filter ? 'HAVING MAX(processed_at) IS NOT NULL' : '' );
+		$having = 'pending' === $filter ? 'HAVING MAX(processed_at) IS NULL' : ( in_array( $filter, array( 'done', 'nopass', 'seen' ), true ) ? 'HAVING MAX(processed_at) IS NOT NULL' : '' );
 		$sql    = "SELECT email, MAX(processed_at) AS processed_at, MAX(user_id) AS user_id FROM $table WHERE $where GROUP BY email $having ORDER BY email ASC";
 
-		$all   = $params ? $wpdb->get_results( $wpdb->prepare( $sql, $params ) ) : $wpdb->get_results( $sql ); // phpcs:ignore
+		$all = $params ? $wpdb->get_results( $wpdb->prepare( $sql, $params ) ) : $wpdb->get_results( $sql ); // phpcs:ignore
+
+		// Activity (read only, from what WordPress already stores) for people who have an account.
+		foreach ( $all as $person ) {
+			$person->act = ! empty( $person->processed_at ) ? self::activity_of( (int) $person->user_id ) : null;
+		}
+
+		if ( 'nopass' === $filter ) {
+			$all = array_values( array_filter( $all, function ( $p ) { return $p->act && 'nopass' === $p->act['state']; } ) );
+		} elseif ( 'seen' === $filter ) {
+			$all = array_values( array_filter( $all, function ( $p ) { return $p->act && $p->act['seen']; } ) );
+		}
+
 		$total = count( $all );
 
 		// Soonest "Expires on" first (people with no end date go last); "sort=email" gives A to Z.
 		$sort = isset( $_GET['so'] ) ? sanitize_key( $_GET['so'] ) : 'expires'; // phpcs:ignore WordPress.Security.NonceVerification
 
-		if ( 'email' !== $sort && $all ) {
+		if ( 'activity' === $sort && $all ) {
+			// Newest activity first; people with no activity (or no account yet) go last, A to Z.
+			usort(
+				$all,
+				function ( $a, $b ) {
+					$ta = $a->act ? (int) $a->act['ts'] : 0;
+					$tb = $b->act ? (int) $b->act['ts'] : 0;
+
+					return $ta === $tb ? strcmp( $a->email, $b->email ) : ( $ta > $tb ? -1 : 1 );
+				}
+			);
+		} elseif ( 'email' !== $sort && $all ) {
 			$everyone = DrWealth_Substack_Subscriber_Importer::staged_rows_for( wp_list_pluck( $all, 'email' ) );
 
 			foreach ( $all as $person ) {
@@ -367,10 +479,13 @@ class DrWealth_Substack_Admin {
 			<select name="sf">
 				<option value="pending" <?php selected( $filter, 'pending' ); ?>>Not processed yet</option>
 				<option value="done" <?php selected( $filter, 'done' ); ?>>Already processed</option>
-				<option value="all" <?php selected( $filter, 'all' ); ?>>Everyone</option>
+				<option value="nopass" <?php selected( $filter, 'nopass' ); ?>>Email sent, no password yet</option>
+					<option value="seen" <?php selected( $filter, 'seen' ); ?>>Has been active on the site</option>
+					<option value="all" <?php selected( $filter, 'all' ); ?>>Everyone</option>
 			</select>
 			<select name="so">
 				<option value="expires" <?php selected( $sort, 'expires' ); ?>>Sort: expires soonest first</option>
+				<option value="activity" <?php selected( $sort, 'activity' ); ?>>Sort: latest activity first</option>
 				<option value="email" <?php selected( $sort, 'email' ); ?>>Sort: email A to Z</option>
 			</select>
 			<input type="search" name="ss" value="<?php echo esc_attr( $search ); ?>" placeholder="Search email" />
@@ -402,6 +517,7 @@ class DrWealth_Substack_Admin {
 						<th>Will get</th>
 						<th>Expires on</th>
 						<th>Status</th>
+						<th>Activity</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -438,6 +554,11 @@ class DrWealth_Substack_Admin {
 								} else {
 									echo '<em>Not processed: no account yet</em>';
 								}
+								?>
+							</td>
+							<td>
+								<?php
+								echo ! empty( $person->act ) ? wp_kses_post( implode( '<br>', array_map( 'esc_html', $person->act['lines'] ) ) ) : '-';
 								?>
 							</td>
 						</tr>

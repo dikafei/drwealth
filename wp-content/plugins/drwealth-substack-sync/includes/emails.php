@@ -653,6 +653,65 @@ function drwealth_emails_send_test( $type, $user ) {
 	return drwealth_emails_deliver( $user->user_email, $subject, $body, drwealth_emails_render( $s[ $prefix . '_subject' ], $user ) );
 }
 
+/* ------------------------------------------------ First visit to a password link */
+
+/**
+ * Remember when someone FIRST opened their "set your password" link (only the first time).
+ * Only counts when the link's key is genuine (valid or expired), so random hits do nothing.
+ * Note: some mail scanners open links automatically, so treat this as "link opened", not proof of a person.
+ */
+function drwealth_emails_note_reset_visit( $user_id, $key ) {
+	$user_id = (int) $user_id;
+	$key     = (string) $key;
+
+	if ( ! $user_id || '' === $key || get_user_meta( $user_id, '_drwealth_reset_link_first_visit', true ) ) {
+		return;
+	}
+
+	$user = get_userdata( $user_id );
+
+	if ( ! $user ) {
+		return;
+	}
+
+	$check = check_password_reset_key( $key, $user->user_login );
+
+	if ( is_wp_error( $check ) && 'expired_key' !== $check->get_error_code() ) {
+		return; // Wrong key.
+	}
+
+	update_user_meta( $user_id, '_drwealth_reset_link_first_visit', current_time( 'mysql' ) );
+}
+
+// WooCommerce My account reset page: ?key=...&id=...
+add_action(
+	'template_redirect',
+	function () {
+		if ( is_admin() || empty( $_GET['key'] ) || empty( $_GET['id'] ) || ! function_exists( 'is_wc_endpoint_url' ) || ! is_wc_endpoint_url( 'lost-password' ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+			return;
+		}
+
+		drwealth_emails_note_reset_visit( (int) $_GET['id'], wp_unslash( $_GET['key'] ) ); // phpcs:ignore WordPress.Security.NonceVerification
+	},
+	1
+);
+
+// Plain wp-login.php reset link: ?action=rp&key=...&login=...
+add_action(
+	'login_form_rp',
+	function () {
+		if ( empty( $_GET['key'] ) || empty( $_GET['login'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+			return;
+		}
+
+		$user = get_user_by( 'login', wp_unslash( $_GET['login'] ) ); // phpcs:ignore WordPress.Security.NonceVerification
+
+		if ( $user ) {
+			drwealth_emails_note_reset_visit( $user->ID, wp_unslash( $_GET['key'] ) ); // phpcs:ignore WordPress.Security.NonceVerification
+		}
+	}
+);
+
 /** "Send test to me" buttons. $options: array of value => label. */
 function drwealth_emails_render_test_form( $options, $return_tab ) {
 	$me = wp_get_current_user();
