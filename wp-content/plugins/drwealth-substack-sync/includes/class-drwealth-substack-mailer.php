@@ -339,8 +339,9 @@ class DrWealth_Substack_Mailer {
 				$expiry_display  = date_i18n( get_option( 'date_format' ), $timestamp );
 				$expiry_sentence = ', valid until ' . $expiry_display . '.';
 			} else {
-				$expiry_display  = 'N/A';
-				$expiry_sentence = '.';
+				// Premium with no end date (special people marked as lifetime).
+				$expiry_display  = 'no end date (lifetime access)';
+				$expiry_sentence = ', which never expires.';
 			}
 		}
 

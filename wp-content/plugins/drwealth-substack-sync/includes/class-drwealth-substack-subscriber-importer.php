@@ -303,8 +303,47 @@ class DrWealth_Substack_Subscriber_Importer {
 		return '';
 	}
 
+	/** Stored in end_override to mean "Premium with no end date" (special people). */
+	const LIFETIME_MARK = '9999-12-31 23:59:59';
+
+	/**
+	 * Give the ticked, not-yet-processed people Premium with no end date. They are processed
+	 * as usual afterwards (account + membership + email); nothing is created here.
+	 *
+	 * @param string[] $emails Emails.
+	 * @return int Number of people marked.
+	 */
+	public static function set_lifetime( $emails ) {
+		global $wpdb;
+
+		self::maybe_install();
+
+		$emails = array_values( array_unique( array_filter( array_map( 'strtolower', array_map( 'sanitize_email', (array) $emails ) ) ) ) );
+		$done   = 0;
+
+		foreach ( $emails as $email ) {
+			$changed = $wpdb->query( $wpdb->prepare( 'UPDATE ' . self::table() . ' SET end_override = %s WHERE email = %s AND processed_at IS NULL', self::LIFETIME_MARK, $email ) ); // phpcs:ignore
+
+			if ( $changed ) {
+				++$done;
+			}
+		}
+
+		return $done;
+	}
+
 	protected static function override_plan( $end, $now = null ) {
 		$now = $now ? (int) $now : time();
+
+		if ( self::LIFETIME_MARK === $end ) {
+			return array(
+				'slug'           => self::MEMBERSHIP_PLAN_PREMIUM_SLUG,
+				'end'            => '',
+				'expiry'         => '',
+				'remaining_days' => 0,
+				'computed_at'    => gmdate( 'Y-m-d H:i:s', $now ),
+			);
+		}
 
 		return array(
 			'slug'           => self::MEMBERSHIP_PLAN_PREMIUM_SLUG,
@@ -860,8 +899,8 @@ class DrWealth_Substack_Subscriber_Importer {
 			return;
 		}
 
-		if ( $is_lifetime ) {
-			$membership->set_end_date( '' ); // Lifetime never expires.
+		if ( $is_lifetime || '' === (string) $end_date ) {
+			$membership->set_end_date( '' ); // Lifetime / no end date: never expires.
 		} elseif ( $end_date ) {
 			// Memberships stores end dates in UTC; our end date is site time (Singapore), so convert it.
 			$membership->set_end_date( get_gmt_from_date( $end_date ) );

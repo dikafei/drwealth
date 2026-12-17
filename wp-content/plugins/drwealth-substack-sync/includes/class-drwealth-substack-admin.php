@@ -504,6 +504,7 @@ class DrWealth_Substack_Admin {
 			<p>
 				<button type="submit" class="button button-primary" onclick="return confirm('For every ticked person: create the account, give the membership and send the email now?');">Create account + membership + email for ticked</button>
 				<button type="submit" name="mode" value="resend" class="button" onclick="return confirm('Send the email again to every ticked person who is already processed? Their membership and end date stay as they are.');">Resend email to ticked (already processed)</button>
+				<button type="submit" name="mode" value="lifetime" class="button" onclick="return confirm('Mark every ticked person (not processed yet) as lifetime, with no end date? Nothing is created or emailed yet.');">Mark ticked as lifetime (no end date)</button>
 				<button type="submit" name="mode" value="remove" class="button" onclick="return confirm('Remove every ticked person from this list? Nothing is deleted from the site: only the list entry goes. Already processed people are not removed.');">Remove ticked from the list</button>
 				<span id="dw-ticked" style="margin-left:8px"></span>
 			</p>
@@ -1643,6 +1644,21 @@ class DrWealth_Substack_Admin {
 
 		$emails = isset( $_POST['emails'] ) ? array_map( 'sanitize_email', (array) wp_unslash( $_POST['emails'] ) ) : array();
 		$mode   = isset( $_POST['mode'] ) ? sanitize_key( $_POST['mode'] ) : '';
+		if ( 'lifetime' === $mode ) {
+			$marked = DrWealth_Substack_Subscriber_Importer::set_lifetime( $emails );
+
+			set_transient(
+				self::TRANSIENT_EMAIL_SEND,
+				array(
+					'message'  => sprintf( 'Marked %d person/people as lifetime (no end date). Nothing is created yet: tick them again and click "Create account + membership + email" when ready.', $marked ),
+					'is_error' => false,
+				),
+				5 * MINUTE_IN_SECONDS
+			);
+			wp_safe_redirect( admin_url( 'tools.php?page=drwealth-substack-sync&tab=subscribers' ) );
+			exit;
+		}
+
 		$result = 'remove' === $mode ? DrWealth_Substack_Subscriber_Importer::remove_emails( $emails ) : ( 'resend' === $mode ? DrWealth_Substack_Subscriber_Importer::resend_emails( $emails ) : DrWealth_Substack_Subscriber_Importer::process_emails( $emails ) );
 
 		$message = sprintf( 'remove' === $mode ? 'Removed %d person/people from the list.' : ( 'resend' === $mode ? 'Email sent again to %d person/people.' : 'Created the account + membership and emailed %d person/people.' ), $result['sent'] );
