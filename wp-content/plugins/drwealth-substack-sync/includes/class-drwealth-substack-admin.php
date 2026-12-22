@@ -60,8 +60,8 @@ class DrWealth_Substack_Admin {
 			return;
 		}
 
-		$allowed_tabs = array( 'posts', 'subscribers', 'email', 'site-emails', 'sender' );
-		$tab          = ( isset( $_GET['tab'] ) && in_array( $_GET['tab'], $allowed_tabs, true ) ) ? $_GET['tab'] : 'posts';
+		$allowed_tabs = array( 'posts', 'subscribers', 'email', 'site-emails', 'sender', 'dwi', 'brain' );
+		$tab         = ( isset( $_GET['tab'] ) && in_array( $_GET['tab'], $allowed_tabs, true ) ) ? $_GET['tab'] : 'posts';
 		$base_url     = admin_url( 'tools.php?page=drwealth-substack-sync' );
 		?>
 		<div class="wrap">
@@ -73,9 +73,15 @@ class DrWealth_Substack_Admin {
 				<a href="<?php echo esc_url( add_query_arg( 'tab', 'email', $base_url ) ); ?>" class="nav-tab <?php echo 'email' === $tab ? 'nav-tab-active' : ''; ?>">Migration Email</a>
 				<a href="<?php echo esc_url( add_query_arg( 'tab', 'site-emails', $base_url ) ); ?>" class="nav-tab <?php echo 'site-emails' === $tab ? 'nav-tab-active' : ''; ?>">Site Emails</a>
 				<a href="<?php echo esc_url( add_query_arg( 'tab', 'sender', $base_url ) ); ?>" class="nav-tab <?php echo 'sender' === $tab ? 'nav-tab-active' : ''; ?>">Sender</a>
+				<a href="<?php echo esc_url( add_query_arg( 'tab', 'dwi', $base_url ) ); ?>" class="nav-tab <?php echo 'dwi' === $tab ? 'nav-tab-active' : ''; ?>">DWI Members import</a>
+				<a href="<?php echo esc_url( add_query_arg( 'tab', 'brain', $base_url ) ); ?>" class="nav-tab <?php echo 'brain' === $tab ? 'nav-tab-active' : ''; ?>">Brain app API</a>
 			</h2>
 
-			<?php if ( 'subscribers' === $tab ) : ?>
+			<?php if ( 'dwi' === $tab ) : ?>
+				<?php function_exists( 'drwealth_dwi_import_render' ) ? drwealth_dwi_import_render() : print( '<p>Needs the drwealth-utilities plugin.</p>' ); ?>
+			<?php elseif ( 'brain' === $tab ) : ?>
+				<?php function_exists( 'drwealth_brain_render_admin' ) ? drwealth_brain_render_admin() : print( '<p>Needs the drwealth-utilities plugin.</p>' ); ?>
+			<?php elseif ( 'subscribers' === $tab ) : ?>
 				<?php self::render_subscribers_tab(); ?>
 			<?php elseif ( 'email' === $tab ) : ?>
 				<?php self::render_email_tab(); ?>
