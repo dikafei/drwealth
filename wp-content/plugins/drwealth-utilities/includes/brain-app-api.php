@@ -388,6 +388,12 @@ add_action(
 		}
 
 		if ( ! is_user_logged_in() ) {
+			// My Account is where logged-out readers are sent, and its address still carries these args.
+			// Let it load (log in / sign up / Google). Once logged in they come back here and get the code.
+			if ( function_exists( 'is_account_page' ) && is_account_page() ) {
+				return;
+			}
+
 			$args = array(
 				'dw_brain_sso' => 1,
 				'return'       => $return, // add_query_arg() encodes it.
