@@ -388,22 +388,23 @@ add_action(
 		}
 
 		if ( ! is_user_logged_in() ) {
-			// My Account is where logged-out readers are sent, and its address still carries these args.
-			// Let it load (log in / sign up / Google). Once logged in they come back here and get the code.
-			if ( function_exists( 'is_account_page' ) && is_account_page() ) {
-				return;
-			}
-
-			$args = array(
-				'dw_brain_sso' => 1,
-				'return'       => $return, // add_query_arg() encodes it.
-			);
-
 			// Logged-out readers go to My Account (it has sign-up as well as log in; wp-login.php has no sign-up).
-			// The same args ride along, so after logging in or signing up they land back here with a code.
-			$login = function_exists( 'wc_get_page_permalink' ) ? add_query_arg( $args, wc_get_page_permalink( 'myaccount' ) ) : wp_login_url( add_query_arg( $args, home_url( '/' ) ) );
+			// redirect_to is the hand-off address. The theme reads it after login, sign-up and Google, and sends
+			// people there, so they come back here already logged in and get the code. add_query_arg() does not
+			// encode the values it adds, so both are encoded here.
+			$here  = add_query_arg(
+				array(
+					'dw_brain_sso' => 1,
+					'return'       => rawurlencode( $return ),
+				),
+				home_url( '/' )
+			);
+			$login = function_exists( 'wc_get_page_permalink' )
+				? add_query_arg( 'redirect_to', rawurlencode( $here ), wc_get_page_permalink( 'myaccount' ) )
+				: wp_login_url( $here );
 
-			wp_safe_redirect( apply_filters( 'drwealth_brain_sso_login_url', $login, $args ) );
+			nocache_headers();
+			wp_safe_redirect( apply_filters( 'drwealth_brain_sso_login_url', $login, $here ) );
 			exit;
 		}
 
@@ -416,41 +417,6 @@ add_action(
 		exit;
 	},
 	1
-);
-
-/**
- * After logging in or signing up on My Account, go back to the Brain hand-off address
- * (it still carries dw_brain_sso and return) instead of the My Account dashboard.
- */
-function drwealth_brain_sso_back( $redirect, $referer ) {
-	if ( ! $referer ) {
-		return $redirect;
-	}
-
-	$query = array();
-	parse_str( (string) wp_parse_url( $referer, PHP_URL_QUERY ), $query );
-
-	if ( ! empty( $query['dw_brain_sso'] ) && ! empty( $query['return'] ) && wp_parse_url( $referer, PHP_URL_HOST ) === wp_parse_url( home_url(), PHP_URL_HOST ) ) {
-		return $referer;
-	}
-
-	return $redirect;
-}
-
-add_filter(
-	'woocommerce_login_redirect',
-	function ( $redirect ) {
-		return drwealth_brain_sso_back( $redirect, function_exists( 'wc_get_raw_referer' ) ? wc_get_raw_referer() : '' );
-	},
-	99
-);
-
-add_filter(
-	'woocommerce_registration_redirect',
-	function ( $redirect ) {
-		return drwealth_brain_sso_back( $redirect, function_exists( 'wc_get_raw_referer' ) ? wc_get_raw_referer() : '' );
-	},
-	99
 );
 
 /* ------------------------------------------------------------------ Admin page (secret + addresses) */
