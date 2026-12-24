@@ -26,3 +26,4 @@ require_once DRWEALTH_UTILITIES_DIR . 'includes/spacing-fixes.php';
 require_once DRWEALTH_UTILITIES_DIR . 'includes/checkout-and-social.php';
 require_once DRWEALTH_UTILITIES_DIR . 'includes/brain-app-api.php';
 require_once DRWEALTH_UTILITIES_DIR . 'includes/dwi-members-import.php';
+require_once DRWEALTH_UTILITIES_DIR . 'includes/premium-credit.php';

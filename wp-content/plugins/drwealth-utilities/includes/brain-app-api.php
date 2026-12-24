@@ -188,7 +188,15 @@ function drwealth_brain_start_free_year( $user_id ) {
 	$membership->set_end_date( $end_gmt );
 	$membership->add_note( 'Free year of Brain started (DWI Members). Ends ' . wp_date( 'j M Y', $end_ts ) . '.' );
 
-	$premium = drwealth_brain_shift_premium( $user_id );
+	$extra   = 0;
+	$premium = drwealth_brain_shift_premium( $user_id, $extra );
+
+	// Premium with no card (moved from Substack): the time they had left becomes extra Brain time.
+	if ( $extra > 0 ) {
+		$end_ts += $extra;
+		$membership->set_end_date( gmdate( 'Y-m-d H:i:s', $end_ts ) );
+		$membership->add_note( sprintf( 'Left-over Premium time added to Brain: %d extra days. Brain now ends %s.', (int) round( $extra / DAY_IN_SECONDS ), wp_date( 'j M Y', $end_ts ) ) );
+	}
 
 	update_user_meta( $user_id, DRWEALTH_BRAIN_STARTED_META, current_time( 'mysql' ) );
 
@@ -201,6 +209,14 @@ function drwealth_brain_start_free_year( $user_id ) {
 	);
 }
 
+/** Regular price of a product, or a fallback when it can't be read. */
+function drwealth_brain_price( $product_id, $fallback ) {
+	$product = function_exists( 'wc_get_product' ) ? wc_get_product( $product_id ) : null;
+	$price   = $product ? (float) $product->get_regular_price() : 0;
+
+	return $price > 0 ? $price : (float) $fallback;
+}
+
 /**
  * Brain includes Premium, so they shouldn't pay for both. Move Premium one year later:
  * the next charge of a Premium subscription, or the end date of a Premium membership with
@@ -208,7 +224,9 @@ function drwealth_brain_start_free_year( $user_id ) {
  *
  * @return string What was done (for the response and the notes).
  */
-function drwealth_brain_shift_premium( $user_id ) {
+function drwealth_brain_shift_premium( $user_id, &$extra_seconds = 0 ) {
+	$extra_seconds = 0;
+
 	$product_ids = (array) apply_filters( 'drwealth_brain_premium_product_ids', array( 146205096, 146205144 ) ); // Premium Monthly, Premium Yearly.
 
 	if ( function_exists( 'wcs_get_users_subscriptions' ) ) {
@@ -253,15 +271,66 @@ function drwealth_brain_shift_premium( $user_id ) {
 		$end = (int) $premium->get_end_date( 'timestamp' );
 
 		if ( $end ) {
-			$new = strtotime( '+1 year', $end );
-			$premium->set_end_date( gmdate( 'Y-m-d H:i:s', $new ) );
-			$premium->add_note( 'Free year of Brain started: Premium end date moved from ' . wp_date( 'j M Y', $end ) . ' to ' . wp_date( 'j M Y', $new ) . '.' );
+			$left = $end - time();
 
-			return 'membership_end_moved';
+			if ( $left <= 0 ) {
+				return 'nothing_to_move';
+			}
+
+			// Value of the time left (at the Premium yearly price) divided by what a year of Brain costs.
+			$premium_year = (float) apply_filters( 'drwealth_brain_premium_year_price', drwealth_brain_price( 146205144, 98 ) );
+			// Insiders only: converted at the Insider price (Brain yearly with the DWI Members discount, 50% = S$99).
+			$insider_off  = (float) apply_filters( 'drwealth_brain_insider_discount', 0.5 );
+
+			// Agreed exception (3 readers with very large leftovers): their time is converted at the normal Brain price
+			// instead. This only affects the conversion. If they buy Brain later they still pay the Insider price.
+			$user          = get_userdata( $user_id );
+			$full_rate_for = array_map( 'strtolower', (array) apply_filters( 'drwealth_brain_full_rate_emails', array( 'whoongchun@gmail.com', 'christophersoh@yahoo.com', 'wkjpoh@yahoo.com.au' ) ) );
+
+			if ( $user && in_array( strtolower( $user->user_email ), $full_rate_for, true ) ) {
+				$insider_off = 0;
+			}
+
+			$brain_year   = (float) apply_filters( 'drwealth_brain_convert_price', drwealth_brain_price( 146205145, 198 ) * ( 1 - $insider_off ) );
+			$extra        = (int) round( $left * $premium_year / $brain_year );
+			$max_extra    = (int) apply_filters( 'drwealth_brain_max_extra_seconds', 0 ); // 0 = no cap.
+			$extra        = $max_extra > 0 ? min( $extra, $max_extra ) : $extra;
+
+			$extra_seconds = $extra;
+			$premium->add_note( sprintf( 'Free year of Brain started: Premium time left (%d days) was turned into %d extra days of Brain. The Premium end date is not changed.', (int) round( $left / DAY_IN_SECONDS ), (int) round( $extra / DAY_IN_SECONDS ) ) );
+
+			return 'membership_time_added_to_brain';
 		}
 	}
 
 	return 'nothing_to_move';
+}
+
+/**
+ * Premium "ending soon" / "ended" emails must not go out while the person still has active Brain
+ * (their Premium time was turned into Brain time, so it can run out during the Brain year).
+ */
+foreach ( array( 'wc_memberships_user_membership_ending_soon_email', 'wc_memberships_user_membership_ended_email', 'wc_memberships_user_membership_renewal_reminder_email' ) as $drwealth_brain_email_id ) {
+	add_filter(
+		'woocommerce_email_enabled_' . $drwealth_brain_email_id,
+		function ( $enabled, $membership = null ) {
+			if ( ! $enabled || ! ( $membership instanceof WC_Memberships_User_Membership ) || ! function_exists( 'wc_memberships_get_user_membership' ) ) {
+				return $enabled;
+			}
+
+			$plan = $membership->get_plan();
+
+			if ( ! $plan || DRWEALTH_BRAIN_PREMIUM_SLUG !== $plan->get_slug() ) {
+				return $enabled;
+			}
+
+			$brain = wc_memberships_get_user_membership( $membership->get_user_id(), DRWEALTH_BRAIN_PLAN_SLUG );
+
+			return ( $brain instanceof WC_Memberships_User_Membership && $brain->is_active() ) ? false : $enabled;
+		},
+		20,
+		2
+	);
 }
 
 /* ------------------------------------------------------------------ REST endpoints */
